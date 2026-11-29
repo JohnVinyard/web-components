@@ -1052,18 +1052,32 @@ export class AudioView extends HTMLElement {
         (_a = this.resizeObserver) === null || _a === void 0 ? void 0 : _a.disconnect();
         this.resizeObserver = null;
     }
-    playAudio(url, startSeconds, durationSeconds = 5, timestamp = 0) {
+    playAudio(url, startSeconds, durationSeconds, timestamp = 0) {
         return __awaiter(this, void 0, void 0, function* () {
-            const duration = this.currentEndTimeSeconds !== null
-                ? this.currentEndTimeSeconds - startSeconds
-                : durationSeconds;
+            // An explicit duration always wins;  otherwise, play to the end of
+            // the visible region, falling back to the end of the sound.  Either
+            // way, never run past the end of the sound, so that the play-head
+            // and the "finished" timeout match what's actually audible.
+            const soundEndSeconds = this.buffer !== null ? this.buffer.duration : Infinity;
+            const remainingSeconds = Math.max(0, soundEndSeconds - startSeconds);
+            let duration;
+            if (durationSeconds !== undefined) {
+                duration = durationSeconds;
+            }
+            else if (this.currentEndTimeSeconds !== null) {
+                duration = this.currentEndTimeSeconds - startSeconds;
+            }
+            else {
+                duration = Number.isFinite(remainingSeconds) ? remainingSeconds : 5;
+            }
+            duration = Math.max(0, Math.min(duration, remainingSeconds));
             const playedEvent = new CustomEvent('audio-view-played', {
                 cancelable: true,
                 bubbles: true,
                 detail: {
                     url,
                     startSeconds,
-                    durationSeconds,
+                    durationSeconds: duration,
                     eventTime: timestamp / 1000,
                 },
             });

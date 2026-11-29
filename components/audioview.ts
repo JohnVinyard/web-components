@@ -1415,13 +1415,26 @@ export class AudioView extends HTMLElement {
     public async playAudio(
         url: string,
         startSeconds: number,
-        durationSeconds: number = 5,
+        durationSeconds?: number,
         timestamp: number = 0
     ) {
-        const duration =
-            this.currentEndTimeSeconds !== null
-                ? this.currentEndTimeSeconds - startSeconds
-                : durationSeconds;
+        // An explicit duration always wins;  otherwise, play to the end of
+        // the visible region, falling back to the end of the sound.  Either
+        // way, never run past the end of the sound, so that the play-head
+        // and the "finished" timeout match what's actually audible.
+        const soundEndSeconds =
+            this.buffer !== null ? this.buffer.duration : Infinity;
+        const remainingSeconds = Math.max(0, soundEndSeconds - startSeconds);
+
+        let duration: number;
+        if (durationSeconds !== undefined) {
+            duration = durationSeconds;
+        } else if (this.currentEndTimeSeconds !== null) {
+            duration = this.currentEndTimeSeconds - startSeconds;
+        } else {
+            duration = Number.isFinite(remainingSeconds) ? remainingSeconds : 5;
+        }
+        duration = Math.max(0, Math.min(duration, remainingSeconds));
 
         const playedEvent = new CustomEvent('audio-view-played', {
             cancelable: true,
@@ -1429,7 +1442,7 @@ export class AudioView extends HTMLElement {
             detail: {
                 url,
                 startSeconds,
-                durationSeconds,
+                durationSeconds: duration,
                 eventTime: timestamp / 1000,
             },
         });
