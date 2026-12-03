@@ -236,7 +236,7 @@ export class PluckStringSimulation extends HTMLElement {
                 <option value="string" selected>String</option>
                 <option value="plate">Plate</option>
                 <option value="random">Random</option>
-                <option value="multi-string">Harp</option>
+                <option value="harp">Harp</option>
             </select>
         </div>
         <div class="control">
@@ -427,19 +427,10 @@ export class PluckStringSimulation extends HTMLElement {
                     type: 'model-type',
                     value: newValue,
                 };
+                // The worklet keeps the current slider values when the model
+                // changes (each model sets its own pitch), so the sliders stay
+                // where they are
                 this.node.port.postMessage(message);
-                if (newValue === 'string' ||
-                    newValue === 'random' ||
-                    newValue === 'multi-string') {
-                    massSlider.value = '10';
-                    tensionSlider.value = '0.5';
-                    dampingSlider.value = '0.9998';
-                }
-                else if (newValue === 'plate') {
-                    massSlider.value = '20';
-                    tensionSlider.value = '0.1';
-                    dampingSlider.value = '0.9998';
-                }
             }
         });
         const injectForce = (xPos, yPos, magnitude = 1, frce = null) => {
@@ -448,7 +439,7 @@ export class PluckStringSimulation extends HTMLElement {
                 .value;
             let f = currentModel === 'plate' ||
                 currentModel === 'random' ||
-                currentModel === 'multi-string'
+                currentModel === 'harp'
                 ? new Float32Array([
                     Math.random() * 0.5 * magnitude,
                     Math.random() * 0.5 * magnitude,
@@ -463,7 +454,7 @@ export class PluckStringSimulation extends HTMLElement {
             const force = {
                 location: currentModel === 'plate' ||
                     currentModel === 'random' ||
-                    currentModel === 'multi-string'
+                    currentModel === 'harp'
                     ? new Float32Array([xPos, yPos])
                     : new Float32Array([0, yPos]),
                 force: f,

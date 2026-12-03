@@ -647,7 +647,7 @@ interface AdjustParameterEvent {
 }
 
 interface ChangeModelTypeEvent {
-    value: 'string' | 'plate' | 'random' | 'multi-string';
+    value: 'string' | 'plate' | 'random' | 'harp';
     type: 'model-type';
 }
 
@@ -715,7 +715,7 @@ class Physical extends AudioWorkletProcessor {
                     this.setMesh(buildString());
                 } else if (value === 'random') {
                     this.setMesh(buildRandom());
-                } else if (value === 'multi-string') {
+                } else if (value === 'harp') {
                     this.setMesh(buildHarp());
                 } else {
                     throw new Error('Unsupported model type');

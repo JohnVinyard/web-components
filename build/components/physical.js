@@ -497,7 +497,7 @@ class Physical extends AudioWorkletProcessor {
                 else if (value === 'random') {
                     this.setMesh(buildRandom());
                 }
-                else if (value === 'multi-string') {
+                else if (value === 'harp') {
                     this.setMesh(buildHarp());
                 }
                 else {
