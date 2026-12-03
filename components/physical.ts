@@ -30,6 +30,49 @@
  *
  * The tension and mass sliders scale that k/m relative to their default
  * positions, and the result is capped below the mesh's stability limit.
+ *
+ * Finger contact
+ * --------------
+ * A finger (the mouse, while pressed) is a disk that follows the pointer
+ * exactly; nothing in the mesh pushes back on it.  The finger touches the
+ * springs, treated as line segments between their masses (masses alone are
+ * often further apart on screen than the finger is wide).  Each sample, any
+ * segment inside the disk is pushed outward at its closest point by a stiff
+ * one-sided spring (plus some damping of its velocity into the finger), with
+ * the force shared between its two masses.  Once the finger has pushed one of
+ * a segment's masses `PLUCK_DEPTH` away from its rest position, the segment
+ * slips off and is free until it's clear of the finger again: dragging across
+ * a string plucks it.
+ *
+ * After a pluck, a finger left near the string becomes an obstacle it can
+ * rattle against (a buzz, like a sitar's bridge or a harp's bray pins).  Each
+ * segment's contact state moves through:
+ *
+ *   - armed: the finger pushes the segment, and plucks it at `PLUCK_DEPTH`
+ *   - slipped: just plucked; ignored while the string escapes the finger
+ *   - colliding: clear of the finger since its pluck.  Contact is nearly
+ *     elastic (lightly damped), so the vibrating string bounces off the
+ *     finger, and it only slips again if pushed past `COLLISION_SLIP_DEPTH`
+ *     (dragging back through the string).  It's re-armed once the finger is
+ *     beyond the reach of the string's vibration.
+ *
+ * A pluck leaves the finger right at the edge of the string's vibration, so
+ * buzzing needs the finger eased back toward the string afterwards (inside
+ * the reach of its vibration).
+ *
+ * Contact stiffness counts against the same stability budget as the springs,
+ * so the springs are capped a little lower to leave room for it.  A mass can
+ * be touched through several segments at once, so each segment's contact is
+ * scaled down by the number of segments at its busiest mass, keeping any
+ * mass's total contact stiffness within `CONTACT_STIFFNESS`.
+ *
+ * Positions arrive from the main thread only every 10-20ms, so the finger
+ * glides to each new position over `FINGER_SMOOTHING_SECONDS` rather than
+ * jumping there (which could skip over strings, or hit masses with a sudden
+ * deep penetration).
+ *
+ * Collision checks are culled once per block: only masses that could come
+ * within reach of the finger during the block are tested every sample.
  */
 
 /** Slider defaults in string.ts and pluck.ts; at these, a mesh plays at its built-in pitch */
@@ -37,8 +80,58 @@ const REFERENCE_TENSION = 0.5;
 const REFERENCE_MASS = 10;
 const DEFAULT_DAMPING = 0.9998;
 
-/** Fraction of the stability limit that k/m may reach */
-const STABILITY_MARGIN = 0.95;
+/**
+ * Largest total stiffness (k/m, summed per mass as a Gershgorin bound) that
+ * keeps the simulation stable, with a safety margin
+ */
+const STABILITY_LIMIT = 0.95 * 4;
+
+/** Largest total stiffness (k/m) of the finger's contact with any mass */
+const CONTACT_STIFFNESS = 0.8;
+
+/**
+ * Fraction of a segment's velocity into the finger removed each sample while
+ * in contact, to keep contacts from chattering
+ */
+const CONTACT_DAMPING = 0.2;
+
+/**
+ * How far the finger can push a mass from its rest position before the mass
+ * slips off, as a fraction of the drawing's height
+ */
+const PLUCK_DEPTH = 0.025;
+
+/**
+ * How far a colliding (just-plucked) segment can be pushed before it slips
+ * off, as a fraction of the drawing's height.  Larger than `PLUCK_DEPTH`, so a
+ * string vibrating after a pluck bounces off the finger rather than slipping
+ * through it.
+ */
+const COLLISION_SLIP_DEPTH = 2 * PLUCK_DEPTH;
+
+/**
+ * Damping of colliding contacts, much lighter than `CONTACT_DAMPING` so a
+ * vibrating string bounces off the finger (buzzes) rather than being muted
+ */
+const COLLISION_DAMPING = 0.02;
+
+/**
+ * A colliding segment is re-armed (can be plucked again) once the finger is
+ * this much further than its radius from the segment's rest position, which
+ * is beyond the reach of the string's vibration after a pluck
+ */
+const REARM_DISTANCE = 1.5 * PLUCK_DEPTH;
+
+// Contact states of a segment
+const ARMED = 0;
+const SLIPPED = 1;
+const COLLIDING = 2;
+
+/** Time over which the finger moves to each newly reported position */
+const FINGER_SMOOTHING_SECONDS = 0.016;
+
+/** Cutoff of the high-pass filter that removes DC from the output */
+const DC_BLOCKER_HZ = 20;
 
 /**
  * Eigenvalue of the `mode`th mode (1-based) of a chain of `nFree` free masses
@@ -88,6 +181,89 @@ interface SimulationParameters {
     tension: number;
     mass: number;
     damping: number;
+}
+
+/**
+ * A finger: a disk that follows reported pointer positions, gliding to each
+ * one over `FINGER_SMOOTHING_SECONDS`.  Positions are in simulation
+ * coordinates: [vertical, horizontal], as fractions of the drawing's height
+ * and width.
+ */
+class Finger {
+    public active = false;
+
+    /** Current position */
+    public p0 = 0;
+    public p1 = 0;
+
+    /** Movement per sample */
+    public v0 = 0;
+    public v1 = 0;
+
+    /** Radius, as a fraction of the drawing's height */
+    public radius = 0.01;
+
+    /** The drawing's width / height, for measuring distances on screen */
+    public aspectRatio = 1;
+
+    /** Incremented on each new press, so meshes can reset contact state */
+    public pressCount = 0;
+
+    /** Samples left until the finger reaches its latest reported position */
+    private remaining = 0;
+
+    public update({ active, position, radius, aspectRatio }: FingerEvent) {
+        this.radius = radius;
+        this.aspectRatio = aspectRatio;
+
+        if (!active) {
+            this.active = false;
+            this.stop();
+            return;
+        }
+
+        if (!this.active) {
+            // A new press: appear at the pointer, rather than sweeping there
+            // from wherever the last press ended
+            this.active = true;
+            this.pressCount += 1;
+            this.p0 = position[0];
+            this.p1 = position[1];
+            this.stop();
+            return;
+        }
+
+        const steps = Math.max(
+            1,
+            Math.round(FINGER_SMOOTHING_SECONDS * sampleRate)
+        );
+        this.v0 = (position[0] - this.p0) / steps;
+        this.v1 = (position[1] - this.p1) / steps;
+        this.remaining = steps;
+    }
+
+    /** Advance one sample */
+    public step() {
+        if (this.remaining > 0) {
+            this.p0 += this.v0;
+            this.p1 += this.v1;
+            this.remaining -= 1;
+            if (this.remaining === 0) {
+                this.stop();
+            }
+        }
+    }
+
+    /** How many of the next `n` samples the finger will be moving */
+    public movingSamples(n: number): number {
+        return Math.min(n, this.remaining);
+    }
+
+    private stop() {
+        this.v0 = 0;
+        this.v1 = 0;
+        this.remaining = 0;
+    }
 }
 
 class SpringMesh {
@@ -146,7 +322,34 @@ class SpringMesh {
     /** Contribution of each mass's displacement to the output */
     private readonly outputGain: Float64Array;
 
+    /** The mass most recently struck or touched by the finger */
     private struckIndex = -1;
+
+    /**
+     * Segments the finger can touch: every spring with at least one free
+     * mass, as pairs of mass indices (the second may be a fixed mass)
+     */
+    private readonly segmentA: Int32Array;
+    private readonly segmentB: Int32Array;
+
+    /** Each segment's share of the contact stiffness */
+    private readonly segmentContactScale: Float64Array;
+
+    /** Each segment's contact state: `ARMED`, `SLIPPED` or `COLLIDING` */
+    private readonly contactState: Uint8Array;
+
+    /** Segments close enough to the finger to test during the current block */
+    private readonly candidates: Int32Array;
+
+    /** The finger's press count when contact state was last reset */
+    private fingerPressCount = -1;
+
+    // High-pass (DC blocker) filter state and coefficient
+    private dcPreviousInput = 0;
+    private dcPreviousOutput = 0;
+    private readonly dcCoefficient = Math.exp(
+        (-2 * Math.PI * DC_BLOCKER_HZ) / sampleRate
+    );
 
     // Preallocated structures for reporting positions to the main thread
     private readonly displayPositions: Float32Array[];
@@ -157,8 +360,15 @@ class SpringMesh {
      * @param springs The springs (and, implicitly, masses) making up the mesh
      * @param baseKOverM k/m when the tension and mass sliders are at their
      * default positions; this sets the mesh's pitch
+     * @param outputScale gain applied to the summed output before
+     * soft-clipping; each builder sets it so a single pluck by the finger
+     * peaks at about 0.5
      */
-    constructor(springs: Spring[], private readonly baseKOverM: number) {
+    constructor(
+        springs: Spring[],
+        private readonly baseKOverM: number,
+        private readonly outputScale: number = 1
+    ) {
         const indexOf = new Map<Mass, number>();
         this.masses = [];
         for (const { m1, m2 } of springs) {
@@ -221,6 +431,35 @@ class SpringMesh {
         this.springK = new Float64Array(springA.length);
         this.groundK = new Float64Array(ground.length);
 
+        // Segments for finger contact, and how many touch each mass
+        const segmentA: number[] = [];
+        const segmentB: number[] = [];
+        const segmentsAtMass = new Float64Array(n);
+        for (const { m1, m2 } of springs) {
+            const i = indexOf.get(m1);
+            const j = indexOf.get(m2);
+            if (i !== j && !(m1.fixed && m2.fixed)) {
+                segmentA.push(i);
+                segmentB.push(j);
+                segmentsAtMass[i] += 1;
+                segmentsAtMass[j] += 1;
+            }
+        }
+        this.segmentA = Int32Array.from(segmentA);
+        this.segmentB = Int32Array.from(segmentB);
+        this.segmentContactScale = Float64Array.from(
+            segmentA.map((i, s) => {
+                const j = segmentB[s];
+                const busiest = Math.max(
+                    this.masses[i].fixed ? 1 : segmentsAtMass[i],
+                    this.masses[j].fixed ? 1 : segmentsAtMass[j]
+                );
+                return 1 / busiest;
+            })
+        );
+        this.contactState = new Uint8Array(segmentA.length);
+        this.candidates = new Int32Array(segmentA.length);
+
         // Bound the largest eigenvalue of the (stiffness-weighted) spring
         // network (Gershgorin): for each free mass, (total stiffness of
         // springs attached to it) + (total stiffness of springs to other free
@@ -248,9 +487,10 @@ class SpringMesh {
                 diagonal[i] + offDiagonal[i]
             );
         }
+        // Leave room in the budget for the finger's contact stiffness
         this.maxKOverM =
             maxEigenvalue > 0
-                ? (STABILITY_MARGIN * 4) / maxEigenvalue
+                ? (STABILITY_LIMIT - CONTACT_STIFFNESS) / maxEigenvalue
                 : Number.POSITIVE_INFINITY;
         this.updateStiffness();
 
@@ -353,12 +593,107 @@ class SpringMesh {
     }
 
     /**
-     * Advance the simulation one step per sample of `output`, writing the
-     * (soft-clipped) total x displacement of all masses, weighted by their
-     * output gains, into it
+     * Find the segments that could come within reach of the finger during the
+     * next `nSamples` samples, and return how many there are (they're stored
+     * in `candidates`).  This compares bounding boxes, in drawing-height
+     * units: the finger's path during the block, and each segment's current
+     * extent, both grown by how far things can move in a block.
+     *
+     * Also re-arms segments the finger has moved away from.
      */
-    public render(output: Float32Array) {
+    private findCandidates(finger: Finger, nSamples: number): number {
         const {
+            segmentA,
+            segmentB,
+            restX,
+            restY,
+            ux,
+            uy,
+            contactState,
+            candidates,
+        } = this;
+
+        if (finger.pressCount !== this.fingerPressCount) {
+            // A new press; every segment can be plucked
+            contactState.fill(ARMED);
+            this.fingerPressCount = finger.pressCount;
+        }
+
+        const ratio = finger.aspectRatio;
+        const moving = finger.movingSamples(nSamples);
+        const s0 = finger.p0;
+        const s1 = finger.p1 * ratio;
+        const e0 = s0 + finger.v0 * moving;
+        const e1 = s1 + finger.v1 * moving * ratio;
+
+        // Masses near the finger stay within about COLLISION_SLIP_DEPTH of
+        // rest, so can move at most about twice that during the block
+        const reach = finger.radius + 2 * COLLISION_SLIP_DEPTH + 0.01;
+        const min0 = Math.min(s0, e0) - reach;
+        const max0 = Math.max(s0, e0) + reach;
+        const min1 = Math.min(s1, e1) - reach;
+        const max1 = Math.max(s1, e1) + reach;
+
+        const rearm = finger.radius + REARM_DISTANCE;
+        const rearmSquared = rearm * rearm;
+
+        let count = 0;
+        for (let s = 0; s < segmentA.length; s++) {
+            const i = segmentA[s];
+            const j = segmentB[s];
+            const a0 = restX[i] + ux[i];
+            const b0 = restX[j] + ux[j];
+            const a1 = (restY[i] + uy[i]) * ratio;
+            const b1 = (restY[j] + uy[j]) * ratio;
+
+            if (
+                !(
+                    Math.max(a0, b0) >= min0 &&
+                    Math.min(a0, b0) <= max0 &&
+                    Math.max(a1, b1) >= min1 &&
+                    Math.min(a1, b1) <= max1
+                )
+            ) {
+                // Far from the finger
+                contactState[s] = ARMED;
+                continue;
+            }
+
+            candidates[count] = s;
+            count += 1;
+
+            if (contactState[s] === COLLIDING) {
+                // Re-arm once the finger is beyond the reach of the string's
+                // vibration: measured from the segment's rest position
+                const r0 = restX[i];
+                const r1 = restY[i] * ratio;
+                const q0 = restX[j] - r0;
+                const q1 = restY[j] * ratio - r1;
+                const lengthSquared = q0 * q0 + q1 * q1;
+                let along = 0;
+                if (lengthSquared > 0) {
+                    along = ((s0 - r0) * q0 + (s1 - r1) * q1) / lengthSquared;
+                    along = along < 0 ? 0 : along > 1 ? 1 : along;
+                }
+                const d0 = r0 + along * q0 - s0;
+                const d1 = r1 + along * q1 - s1;
+                if (d0 * d0 + d1 * d1 > rearmSquared) {
+                    contactState[s] = ARMED;
+                }
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Advance the simulation one step per sample of `output`, writing the
+     * total x displacement of all masses, weighted by their output gains,
+     * high-passed and soft-clipped, into it
+     */
+    public render(output: Float32Array, finger: Finger) {
+        const {
+            restX,
+            restY,
             ux,
             uy,
             vx,
@@ -372,11 +707,31 @@ class SpringMesh {
             groundK,
             freeIndices,
             outputGain,
+            segmentA,
+            segmentB,
+            segmentContactScale,
+            contactState,
+            candidates,
+            outputScale,
+            dcCoefficient,
         } = this;
         const damping = this.damping;
         const nSprings = springA.length;
         const nGround = groundIndices.length;
         const nFree = freeIndices.length;
+
+        const nCandidates = finger.active
+            ? this.findCandidates(finger, output.length)
+            : 0;
+        const ratio = finger.aspectRatio;
+        const radius = finger.radius;
+        const radiusSquared = radius * radius;
+        const depthSquared = PLUCK_DEPTH * PLUCK_DEPTH;
+        const collisionSlipDepthSquared =
+            COLLISION_SLIP_DEPTH * COLLISION_SLIP_DEPTH;
+
+        let dcPreviousInput = this.dcPreviousInput;
+        let dcPreviousOutput = this.dcPreviousOutput;
 
         for (let t = 0; t < output.length; t++) {
             // Spring forces: equal and opposite on each end
@@ -399,6 +754,100 @@ class SpringMesh {
                 ay[i] -= k * uy[i];
             }
 
+            // Finger contact.  Distances are measured on screen (in units of
+            // the drawing's height), so the finger is round as drawn.
+            if (finger.active) {
+                finger.step();
+                const f0 = finger.p0;
+                const f1 = finger.p1 * ratio;
+                const fv0 = finger.v0;
+                const fv1 = finger.v1 * ratio;
+
+                for (let c = 0; c < nCandidates; c++) {
+                    const s = candidates[c];
+                    const i = segmentA[s];
+                    const j = segmentB[s];
+
+                    // Closest point on the segment to the finger's center
+                    const a0 = restX[i] + ux[i];
+                    const a1 = (restY[i] + uy[i]) * ratio;
+                    const e0 = restX[j] + ux[j] - a0;
+                    const e1 = (restY[j] + uy[j]) * ratio - a1;
+                    const lengthSquared = e0 * e0 + e1 * e1;
+                    let along = 0;
+                    if (lengthSquared > 0) {
+                        along =
+                            ((f0 - a0) * e0 + (f1 - a1) * e1) / lengthSquared;
+                        along = along < 0 ? 0 : along > 1 ? 1 : along;
+                    }
+                    const d0 = a0 + along * e0 - f0;
+                    const d1 = a1 + along * e1 - f1;
+                    const distanceSquared = d0 * d0 + d1 * d1;
+
+                    const state = contactState[s];
+
+                    if (distanceSquared >= radiusSquared) {
+                        // Clear of the finger.  A just-plucked segment can now
+                        // collide with it (until it's re-armed).
+                        if (state === SLIPPED) {
+                            contactState[s] = COLLIDING;
+                        }
+                        continue;
+                    }
+                    if (state === SLIPPED || distanceSquared === 0) {
+                        continue;
+                    }
+
+                    // Either mass pushed far enough: slip off (pluck)
+                    const colliding = state === COLLIDING;
+                    const slipDepthSquared = colliding
+                        ? collisionSlipDepthSquared
+                        : depthSquared;
+                    const si = uy[i] * ratio;
+                    const sj = uy[j] * ratio;
+                    if (
+                        ux[i] * ux[i] + si * si > slipDepthSquared ||
+                        ux[j] * ux[j] + sj * sj > slipDepthSquared
+                    ) {
+                        contactState[s] = SLIPPED;
+                        continue;
+                    }
+
+                    // Push the closest point outward from the finger's center,
+                    // with damping of its velocity (relative to the finger)
+                    // into it, and share the push between the two masses
+                    const distance = Math.sqrt(distanceSquared);
+                    const n0 = d0 / distance;
+                    const n1 = d1 / distance;
+                    const wi = 1 - along;
+                    const wj = along;
+                    const approach =
+                        (wi * vx[i] + wj * vx[j] - fv0) * n0 +
+                        ((wi * vy[i] + wj * vy[j]) * ratio - fv1) * n1;
+                    const penetration = radius - distance;
+                    // Colliding contacts are only lightly damped, so the string
+                    // bounces off the finger rather than being muted
+                    let push = CONTACT_STIFFNESS * penetration;
+                    if (approach < 0) {
+                        push -=
+                            (colliding ? COLLISION_DAMPING : CONTACT_DAMPING) *
+                            approach;
+                    }
+                    push *= segmentContactScale[s];
+                    const p0 = push * n0;
+                    const p1 = (push * n1) / ratio;
+
+                    // Fixed masses' accelerations are never used
+                    ax[i] += wi * p0;
+                    ay[i] += wi * p1;
+                    ax[j] += wj * p0;
+                    ay[j] += wj * p1;
+
+                    this.struckIndex =
+                        wi >= wj || this.masses[j].fixed ? i : j;
+                }
+            }
+
             // Integrate (velocity, then position, then damping), clear
             // accumulated forces and sum the output in a single pass
             let sample = 0;
@@ -415,8 +864,18 @@ class SpringMesh {
                 sample += outputGain[i] * ux[i];
             }
 
-            output[t] = Math.tanh(sample);
+            // Remove DC (e.g. a string held aside by the finger), then
+            // soft-clip
+            const highPassed =
+                sample - dcPreviousInput + dcCoefficient * dcPreviousOutput;
+            dcPreviousInput = sample;
+            dcPreviousOutput = highPassed;
+
+            output[t] = Math.tanh(outputScale * highPassed);
         }
+
+        this.dcPreviousInput = dcPreviousInput;
+        this.dcPreviousOutput = dcPreviousOutput;
     }
 }
 
@@ -447,7 +906,7 @@ const buildRandom = (nMasses: number = 512): SpringMesh => {
         springs.push(new Spring(m1, m2));
     }
 
-    return new SpringMesh(springs, 0.1 / 20);
+    return new SpringMesh(springs, 0.1 / 20, 0.13);
 };
 
 /**
@@ -494,7 +953,8 @@ const buildPlate = (
     const lowestEigenvalue = 2 * chainEigenvalue(width - 2);
     return new SpringMesh(
         springs,
-        kOverMForFrequency(fundamentalHz, lowestEigenvalue)
+        kOverMForFrequency(fundamentalHz, lowestEigenvalue),
+        0.18
     );
 };
 
@@ -544,7 +1004,8 @@ const buildString = (
 ): SpringMesh => {
     return new SpringMesh(
         stringSprings(nMasses, 0.5, 0, 1, ''),
-        kOverMForFrequency(fundamentalHz, chainEigenvalue(nMasses - 2))
+        kOverMForFrequency(fundamentalHz, chainEigenvalue(nMasses - 2)),
+        0.3
     );
 };
 
@@ -631,7 +1092,7 @@ const buildHarp = (
     });
 
     // Each string's stiffness already holds its own k/m
-    return new SpringMesh(springs, 1);
+    return new SpringMesh(springs, 1, 0.7);
 };
 
 interface ForceInjectionEvent {
@@ -651,10 +1112,26 @@ interface ChangeModelTypeEvent {
     type: 'model-type';
 }
 
+/**
+ * The finger (e.g. the mouse while pressed).  Sent on press, on each move
+ * while pressed, and with `active: false` on release.
+ */
+interface FingerEvent {
+    type: 'finger';
+    active: boolean;
+    /** [vertical, horizontal], as fractions of the drawing's height and width */
+    position: [number, number];
+    /** As a fraction of the drawing's height */
+    radius: number;
+    /** The drawing's width / height */
+    aspectRatio: number;
+}
+
 type CommunicationEvent =
     | ForceInjectionEvent
     | AdjustParameterEvent
-    | ChangeModelTypeEvent;
+    | ChangeModelTypeEvent
+    | FingerEvent;
 
 interface MassInfo {
     position: Float32Array;
@@ -674,6 +1151,7 @@ interface MeshInfo {
 class Physical extends AudioWorkletProcessor {
     private eventQueue: ForceInjectionEvent[] = [];
     private mesh: SpringMesh = null;
+    private readonly finger = new Finger();
     private samplesComputed = 0;
 
     /**
@@ -691,10 +1169,10 @@ class Physical extends AudioWorkletProcessor {
 
         this.setMesh(buildString());
 
-        this.port.postMessage(this.mesh.toMeshInfo());
-
         this.port.onmessage = (event: MessageEvent<CommunicationEvent>) => {
-            if (event.data.type === 'force-injection') {
+            if (event.data.type === 'finger') {
+                this.finger.update(event.data);
+            } else if (event.data.type === 'force-injection') {
                 this.eventQueue.push(event.data);
             } else if (event.data.type === 'adjust-parameter') {
                 const { name, value } = event.data;
@@ -727,6 +1205,8 @@ class Physical extends AudioWorkletProcessor {
     private setMesh(mesh: SpringMesh) {
         mesh.setParameters(this.parameters);
         this.mesh = mesh;
+        // Draw the new mesh right away, even if audio hasn't started yet
+        this.port.postMessage(this.mesh.toMeshInfo());
     }
 
     process(
@@ -742,7 +1222,7 @@ class Physical extends AudioWorkletProcessor {
             this.mesh.strike(f.location, f.force);
         }
 
-        this.mesh.render(left);
+        this.mesh.render(left, this.finger);
         this.samplesComputed += left.length;
 
         if (this.samplesComputed % 1024 === 0) {

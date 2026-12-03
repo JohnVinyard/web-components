@@ -35,17 +35,13 @@ const urlForModel = (model) => {
     }
     return url.toString();
 };
-const distance = (a, b) => {
-    let distance = 0;
-    for (let i = 0; i < a.length; i++) {
-        distance += Math.pow((a[i] - b[i]), 2);
-    }
-    return Math.sqrt(distance);
-};
 /** Radius of a drawn mass, as a fraction of the drawing's height */
 const MASS_RADIUS = 0.004;
-/** Radius of the cursor's mass, as a fraction of the drawing's height */
-const CURSOR_RADIUS = 0.006;
+/**
+ * Radius of the finger (the mouse while pressed), as a fraction of the
+ * drawing's height.  The worklet uses this for collisions too.
+ */
+const FINGER_RADIUS = 0.012;
 /**
  * Width of a spring's line, in screen pixels.  Lines use
  * `vector-effect="non-scaling-stroke"`, so the stretched viewBox doesn't make
@@ -63,17 +59,15 @@ const compensateForAspectRatio = (x, y, widthToHeightRatio) => `translate(${x} $
 export class PhysicalStringSimulation extends HTMLElement {
     constructor() {
         super();
-        this.initialized = false;
+        this.audioContext = null;
         this.widthToHeightRatio = 1;
         this.resizeObserver = null;
         this.onKeyDown = null;
         this.onPopState = null;
         this.node = null;
         this.isUsingAccelerometer = false;
-        this.massPosition = new Float32Array(2);
-        this.mass = 1;
-        this.meshInfo = null;
-        this.massPosition = new Float32Array([0, 0]);
+        /** The pointer acting as the finger, while one is pressed */
+        this.activePointerId = null;
     }
     render() {
         var _a;
@@ -94,7 +88,12 @@ export class PhysicalStringSimulation extends HTMLElement {
             #click-area {
                 width: 100%;
                 height: 50vh;
-                cursor: pointer;
+                cursor: crosshair;
+                /* Dragging plays the instrument, rather than scrolling or
+                   selecting */
+                touch-action: none;
+                user-select: none;
+                -webkit-user-select: none;
                 background-color: #e6bfdb;
                 position: relative;
                 background: rgb(217,193,217);
@@ -103,6 +102,15 @@ export class PhysicalStringSimulation extends HTMLElement {
 
             #click-area svg {
                 display: block;
+            }
+
+            #finger-overlay {
+                position: absolute;
+                top: 0;
+                left: 0;
+                width: 100%;
+                height: 100%;
+                pointer-events: none;
             }
 
             #fullscreen-toggle {
@@ -134,13 +142,6 @@ export class PhysicalStringSimulation extends HTMLElement {
                 display: none;
             }
 
-            #intro {
-                position: absolute;
-                top: 50%;
-                left: 50%;
-                transform: translate(-50%, -50%);
-            }
-            
             label {
                 color: #eee;
             }
@@ -162,11 +163,19 @@ export class PhysicalStringSimulation extends HTMLElement {
             }
         </style>
         <div id="stage">
-            <div id="click-area">
-                <div id="intro">
-                    <h5>Click to Start</h5>
-                </div>
-            </div>
+            <div id="click-area"></div>
+            <svg
+                id="finger-overlay"
+                viewBox="0 0 1 1"
+                preserveAspectRatio="none"
+            >
+                <circle
+                    id="finger"
+                    r="${FINGER_RADIUS}"
+                    fill="rgba(0, 0, 0, 0.35)"
+                    visibility="hidden"
+                ></circle>
+            </svg>
             <button id="fullscreen-toggle" type="button">Full screen</button>
         </div>
         <div id="controls">
@@ -254,43 +263,10 @@ export class PhysicalStringSimulation extends HTMLElement {
             }
         };
         window.addEventListener('keydown', this.onKeyDown);
-        const collisionCheck = (xPos, yPos, frc = null) => {
-            if (this.meshInfo !== null) {
-                const { masses } = this.meshInfo;
-                let dist = Number.MAX_SAFE_INTEGER;
-                for (const mass of masses) {
-                    const d = distance(mass.position, this.massPosition);
-                    if (d < dist) {
-                        dist = d;
-                    }
-                }
-                if (dist < 0.02) {
-                    injectForce(xPos, yPos, 1, frc);
-                }
-            }
-        };
-        const initialize = () => __awaiter(this, void 0, void 0, function* () {
-            if (this.initialized) {
-                return;
-            }
-            modelTypeSelect.disabled = false;
-            const context = new AudioContext({
-                sampleRate: 22050,
-                latencyHint: 'interactive',
-            });
-            try {
-                yield context.audioWorklet.addModule('build/components/physical.js');
-            }
-            catch (err) {
-                console.log(`Failed to add module due to ${err}`);
-                alert(`Failed to load module due to ${err}`);
-            }
-            const physicalStringSim = new AudioWorkletNode(context, 'physical-string-sim');
-            this.node = physicalStringSim;
-            physicalStringSim.connect(context.destination);
-            this.node.port.onmessage = (event) => {
+        /** Draw the mesh whenever the worklet reports it */
+        const listenForMesh = (node) => {
+            node.port.onmessage = (event) => {
                 const { masses, springs, struck } = event.data;
-                this.meshInfo = event.data;
                 this.mostRecentlyStruck = struck;
                 const ratio = this.widthToHeightRatio;
                 const elements = masses.map((m) => {
@@ -319,8 +295,6 @@ export class PhysicalStringSimulation extends HTMLElement {
                             vector-effect="non-scaling-stroke"
                             ></line>
                         `);
-                const cursorX = this.massPosition[1];
-                const cursorY = this.massPosition[0];
                 clickArea.innerHTML = `
                     <svg
                         viewBox="0 0 1 1"
@@ -332,24 +306,40 @@ export class PhysicalStringSimulation extends HTMLElement {
 
                         ${elements.join('')}
                         ${lines.join('')}
-                        <circle
-                            id="mass"
-                            cx="${cursorX}"
-                            cy="${cursorY}"
-                            r="${CURSOR_RADIUS}"
-                            transform="${compensateForAspectRatio(cursorX, cursorY, ratio)}"
-                        />
                     </svg>
                 `;
             };
+        };
+        /**
+         * Set up audio right away, so the mesh is drawn and ready to play.
+         * Browsers keep the AudioContext suspended until the user interacts
+         * with the page; the first press resumes it.
+         */
+        const setUpAudio = () => __awaiter(this, void 0, void 0, function* () {
+            const context = new AudioContext({
+                sampleRate: 22050,
+                latencyHint: 'interactive',
+            });
+            this.audioContext = context;
+            try {
+                yield context.audioWorklet.addModule('build/components/physical.js');
+            }
+            catch (err) {
+                console.log(`Failed to add module due to ${err}`);
+                alert(`Failed to load module due to ${err}`);
+                return;
+            }
+            const physicalStringSim = new AudioWorkletNode(context, 'physical-string-sim');
+            listenForMesh(physicalStringSim);
+            this.node = physicalStringSim;
+            physicalStringSim.connect(context.destination);
             // The worklet starts with the default model; switch to the one
-            // chosen (e.g. via the URL) before audio started
+            // chosen (e.g. via the URL)
             const model = modelTypeSelect.value;
             if (model !== DEFAULT_MODEL) {
                 sendModel(model);
             }
-            collisionCheck(this.massPosition[0], this.massPosition[1]);
-            this.initialized = true;
+            modelTypeSelect.disabled = false;
         });
         const tensionSlider = shadow.getElementById('tension-slider');
         tensionSlider.addEventListener('input', (event) => {
@@ -415,8 +405,8 @@ export class PhysicalStringSimulation extends HTMLElement {
                 window.history.pushState({ model }, '', urlForModel(model));
             }
         });
-        // Show the model named in the URL.  The audio (and so the model
-        // itself) only starts on the first click; initialize() sends it then.
+        // Show the model named in the URL; setUpAudio() sends it to the
+        // worklet once that's ready
         modelTypeSelect.value = modelFromUrl();
         if (window.location.href !== urlForModel(modelFromUrl())) {
             // e.g. an unrecognized model; fall back to the default's URL
@@ -463,46 +453,77 @@ export class PhysicalStringSimulation extends HTMLElement {
                 this.node.port.postMessage(force);
             }
         };
-        clickArea.addEventListener('click', (event) => __awaiter(this, void 0, void 0, function* () {
-            yield initialize();
+        // The finger: press and drag on the drawing to touch the mesh.  Only
+        // one pointer acts as the finger at a time.
+        const fingerCircle = shadow.getElementById('finger');
+        /** [vertical, horizontal], as fractions of the drawing's height and width */
+        const toPosition = (event) => {
             const rect = clickArea.getBoundingClientRect();
-            const yPos = (event.clientX - rect.left) / rect.width;
-            const xPos = (event.clientY - rect.top) / rect.height;
-            injectForce(xPos, yPos);
-        }));
-        clickArea.addEventListener('mousemove', (event) => __awaiter(this, void 0, void 0, function* () {
-            // await initialize();
-            const rect = clickArea.getBoundingClientRect();
-            const yPos = (event.clientX - rect.left) / rect.width;
-            const xPos = (event.clientY - rect.top) / rect.height;
-            this.massPosition[0] = xPos;
-            this.massPosition[1] = yPos;
-            // TODO: This a quick/cheap proxy for calculating force, which
-            // _should_ be based on acceleration
-            const xDelta = (event.movementX - rect.left) / rect.width;
-            const yDelta = (event.movementY - rect.top) / rect.height;
-            const force = new Float32Array([
-                yDelta * this.mass,
-                xDelta * this.mass,
-            ]);
-            collisionCheck(xPos, yPos, force);
-            // if (this.meshInfo !== null) {
-            //     const { masses } = this.meshInfo;
-            //     let dist = Number.MAX_SAFE_INTEGER;
-            //     for (const mass of masses) {
-            //         const d = distance(mass.position, this.massPosition);
-            //         if (d < dist) {
-            //             dist = d;
-            //         }
-            //     }
-            //     if (dist < 0.003) {
-            //         injectForce(xPos, yPos);
-            //     }
-            // }
-            // const mass = this.shadowRoot.getElementById('mass');
-            // mass.setAttribute('cx', xPos.toString());
-            // mass.setAttribute('cy', yPos.toString());
-        }));
+            return [
+                (event.clientY - rect.top) / rect.height,
+                (event.clientX - rect.left) / rect.width,
+            ];
+        };
+        const sendFinger = (active, position) => {
+            var _a;
+            if ((_a = this.node) === null || _a === void 0 ? void 0 : _a.port) {
+                const message = {
+                    type: 'finger',
+                    active,
+                    position,
+                    radius: FINGER_RADIUS,
+                    aspectRatio: this.widthToHeightRatio,
+                };
+                this.node.port.postMessage(message);
+            }
+        };
+        const drawFinger = (position) => {
+            if (position === null) {
+                fingerCircle.setAttribute('visibility', 'hidden');
+                return;
+            }
+            const [y, x] = position;
+            fingerCircle.setAttribute('cx', x.toString());
+            fingerCircle.setAttribute('cy', y.toString());
+            fingerCircle.setAttribute('transform', compensateForAspectRatio(x, y, this.widthToHeightRatio));
+            fingerCircle.setAttribute('visibility', 'visible');
+        };
+        clickArea.addEventListener('pointerdown', (event) => {
+            var _a;
+            if (this.activePointerId !== null) {
+                return;
+            }
+            if (event.pointerType === 'mouse' && event.button !== 0) {
+                return;
+            }
+            event.preventDefault();
+            // A press counts as the user interaction browsers require
+            (_a = this.audioContext) === null || _a === void 0 ? void 0 : _a.resume();
+            this.activePointerId = event.pointerId;
+            clickArea.setPointerCapture(event.pointerId);
+            const position = toPosition(event);
+            sendFinger(true, position);
+            drawFinger(position);
+        });
+        clickArea.addEventListener('pointermove', (event) => {
+            if (event.pointerId !== this.activePointerId) {
+                return;
+            }
+            const position = toPosition(event);
+            sendFinger(true, position);
+            drawFinger(position);
+        });
+        const release = (event) => {
+            if (event.pointerId !== this.activePointerId) {
+                return;
+            }
+            this.activePointerId = null;
+            sendFinger(false, toPosition(event));
+            drawFinger(null);
+        };
+        clickArea.addEventListener('pointerup', release);
+        clickArea.addEventListener('pointercancel', release);
+        clickArea.addEventListener('lostpointercapture', release);
         const useAcc = () => {
             if (DeviceMotionEvent) {
                 window.addEventListener('devicemotion', (event) => {
@@ -536,6 +557,15 @@ export class PhysicalStringSimulation extends HTMLElement {
             console.log('USING', this.isUsingAccelerometer);
         });
         useAcc();
+        if (this.node) {
+            // Rendered again (e.g. moved in the page); keep the existing
+            // audio, and draw into the new elements
+            listenForMesh(this.node);
+            modelTypeSelect.disabled = false;
+        }
+        else if (!this.audioContext) {
+            setUpAudio();
+        }
     }
     connectedCallback() {
         this.render();
