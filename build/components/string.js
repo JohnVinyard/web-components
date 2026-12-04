@@ -35,6 +35,58 @@ const urlForModel = (model) => {
     }
     return url.toString();
 };
+/**
+ * Convolution reverb impulse responses (the same set as the matching-pursuit
+ * dho-synth demo), fetched on demand from a public bucket that allows
+ * cross-origin requests
+ */
+const REVERB_BASE_URL = 'https://matching-pursuit-reverbs.s3.amazonaws.com/';
+const REVERB_FILES = [
+    'Block Inside.wav',
+    'Bottle Hall.wav',
+    'Cement Blocks 1.wav',
+    'Cement Blocks 2.wav',
+    'Chateau de Logne, Outside.wav',
+    'Conic Long Echo Hall.wav',
+    'Deep Space.wav',
+    'Derlon Sanctuary.wav',
+    'Direct Cabinet N1.wav',
+    'Direct Cabinet N2.wav',
+    'Direct Cabinet N3.wav',
+    'Direct Cabinet N4.wav',
+    'Five Columns Long.wav',
+    'Five Columns.wav',
+    'French 18th Century Salon.wav',
+    'Going Home.wav',
+    'Greek 7 Echo Hall.wav',
+    'Highly Damped Large Room.wav',
+    'In The Silo Revised.wav',
+    'In The Silo.wav',
+    'Large Bottle Hall.wav',
+    'Large Long Echo Hall.wav',
+    'Large Wide Echo Hall.wav',
+    'Masonic Lodge.wav',
+    'Musikvereinsaal.wav',
+    'Narrow Bumpy Space.wav',
+    'Nice Drum Room.wav',
+    'On a Star.wav',
+    'Parking Garage.wav',
+    'Rays.wav',
+    'Right Glass Triangle.wav',
+    'Ruby Room.wav',
+    'Scala Milan Opera Hall.wav',
+    'Small Drum Room.wav',
+    'Small Prehistoric Cave.wav',
+    'St Nicolaes Church.wav',
+    'Trig Room.wav',
+    'Vocal Duo.wav',
+];
+/** The reverb dropdown's value for no reverb */
+const NO_REVERB = '';
+const DEFAULT_REVERB_MIX = 0.35;
+/** Time constant for wet/dry changes, so moving the slider doesn't click */
+const REVERB_MIX_SMOOTHING_SECONDS = 0.02;
+const reverbLabel = (file) => file.replace(/\.wav$/, '');
 /** Radius of a drawn mass, as a fraction of the drawing's height */
 const MASS_RADIUS = 0.004;
 /**
@@ -66,6 +118,19 @@ export class PhysicalStringSimulation extends HTMLElement {
         this.onPopState = null;
         this.node = null;
         this.isUsingAccelerometer = false;
+        /**
+         * Reverb: the worklet feeds `dryGain` directly and `wetGain` through
+         * `convolver`, and both go to the speakers
+         */
+        this.convolver = null;
+        this.dryGain = null;
+        this.wetGain = null;
+        this.reverbFile = NO_REVERB;
+        this.reverbMix = DEFAULT_REVERB_MIX;
+        /** Decoded impulse responses, by file (failed loads are removed) */
+        this.reverbBuffers = new Map();
+        /** Incremented on each choice, so a slow load can't replace a newer one */
+        this.reverbGeneration = 0;
         /** The pointer acting as the finger, while one is pressed */
         this.activePointerId = null;
     }
@@ -225,6 +290,27 @@ export class PhysicalStringSimulation extends HTMLElement {
             />
         </div>
         <div class="control">
+            <label for="reverb-select">
+                Reverb <span id="reverb-status"></span>
+            </label>
+            <select name="reverb-select" id="reverb-select" disabled>
+                <option value="" selected>None</option>
+                ${REVERB_FILES.map((file) => `<option value="${file}">${reverbLabel(file)}</option>`).join('')}
+            </select>
+        </div>
+        <div class="control">
+            <label for="reverb-mix-slider">Reverb Wet/Dry</label>
+            <input
+                type="range"
+                name="reverb-mix-slider"
+                id="reverb-mix-slider"
+                value="${this.reverbMix}"
+                min="0"
+                max="1"
+                step="0.01"
+            />
+        </div>
+        <div class="control">
             <label for="use-accelerometer">Use Accelerometer</label>
             <input 
                 type="checkbox"
@@ -332,7 +418,20 @@ export class PhysicalStringSimulation extends HTMLElement {
             const physicalStringSim = new AudioWorkletNode(context, 'physical-string-sim');
             listenForMesh(physicalStringSim);
             this.node = physicalStringSim;
-            physicalStringSim.connect(context.destination);
+            const convolver = context.createConvolver();
+            convolver.normalize = true;
+            const dryGain = context.createGain();
+            const wetGain = context.createGain();
+            physicalStringSim.connect(dryGain);
+            physicalStringSim.connect(convolver);
+            convolver.connect(wetGain);
+            dryGain.connect(context.destination);
+            wetGain.connect(context.destination);
+            this.convolver = convolver;
+            this.dryGain = dryGain;
+            this.wetGain = wetGain;
+            applyReverbMix();
+            reverbSelect.disabled = false;
             // The worklet starts with the default model; switch to the one
             // chosen (e.g. via the URL)
             const model = modelTypeSelect.value;
@@ -384,6 +483,81 @@ export class PhysicalStringSimulation extends HTMLElement {
             }
         });
         const modelTypeSelect = shadow.getElementById('model-type');
+        const reverbSelect = shadow.getElementById('reverb-select');
+        const reverbMixSlider = shadow.getElementById('reverb-mix-slider');
+        const reverbStatus = shadow.getElementById('reverb-status');
+        reverbSelect.value = this.reverbFile;
+        /**
+         * Equal-power crossfade between dry and wet.  With no reverb (or
+         * while its impulse response loads) the output is all dry.
+         */
+        const applyReverbMix = () => {
+            var _a;
+            const context = this.audioContext;
+            if (!context || !this.dryGain || !this.wetGain) {
+                return;
+            }
+            const wet = this.reverbFile !== NO_REVERB && ((_a = this.convolver) === null || _a === void 0 ? void 0 : _a.buffer)
+                ? this.reverbMix
+                : 0;
+            const now = context.currentTime;
+            this.dryGain.gain.setTargetAtTime(Math.cos((wet * Math.PI) / 2), now, REVERB_MIX_SMOOTHING_SECONDS);
+            this.wetGain.gain.setTargetAtTime(Math.sin((wet * Math.PI) / 2), now, REVERB_MIX_SMOOTHING_SECONDS);
+        };
+        const loadReverb = (file) => {
+            let buffer = this.reverbBuffers.get(file);
+            if (!buffer) {
+                const context = this.audioContext;
+                buffer = fetch(REVERB_BASE_URL + encodeURIComponent(file))
+                    .then((response) => {
+                    if (!response.ok) {
+                        throw new Error(`HTTP ${response.status}`);
+                    }
+                    return response.arrayBuffer();
+                })
+                    // Resampled to the context's rate
+                    .then((data) => context.decodeAudioData(data));
+                this.reverbBuffers.set(file, buffer);
+            }
+            return buffer;
+        };
+        const chooseReverb = (file) => __awaiter(this, void 0, void 0, function* () {
+            const generation = ++this.reverbGeneration;
+            this.reverbFile = file;
+            reverbStatus.textContent = '';
+            if (file === NO_REVERB || !this.convolver) {
+                applyReverbMix();
+                return;
+            }
+            // Stay dry until the new impulse response is ready
+            this.convolver.buffer = null;
+            applyReverbMix();
+            reverbStatus.textContent = '(loading…)';
+            try {
+                const buffer = yield loadReverb(file);
+                if (generation !== this.reverbGeneration) {
+                    return;
+                }
+                this.convolver.buffer = buffer;
+                reverbStatus.textContent = '';
+                applyReverbMix();
+            }
+            catch (err) {
+                console.error(`Failed to load reverb ${file}`, err);
+                // Let a later choice retry
+                this.reverbBuffers.delete(file);
+                if (generation === this.reverbGeneration) {
+                    reverbStatus.textContent = '(failed to load)';
+                }
+            }
+        });
+        reverbSelect.addEventListener('change', () => {
+            chooseReverb(reverbSelect.value);
+        });
+        reverbMixSlider.addEventListener('input', () => {
+            this.reverbMix = parseFloat(reverbMixSlider.value);
+            applyReverbMix();
+        });
         const sendModel = (model) => {
             var _a;
             if ((_a = this.node) === null || _a === void 0 ? void 0 : _a.port) {
@@ -562,6 +736,7 @@ export class PhysicalStringSimulation extends HTMLElement {
             // audio, and draw into the new elements
             listenForMesh(this.node);
             modelTypeSelect.disabled = false;
+            reverbSelect.disabled = false;
         }
         else if (!this.audioContext) {
             setUpAudio();
