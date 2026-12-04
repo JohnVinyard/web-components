@@ -7,6 +7,7 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
         step((generator = generator.apply(thisArg, _arguments || [])).next());
     });
 };
+import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 const pointsEqual = (p1, p2) => {
     return p1[0] == p2[0] && p1[1] == p2[1];
 };
@@ -87,6 +88,47 @@ const DEFAULT_REVERB_MIX = 0.35;
 /** Time constant for wet/dry changes, so moving the slider doesn't click */
 const REVERB_MIX_SMOOTHING_SECONDS = 0.02;
 const reverbLabel = (file) => file.replace(/\.wav$/, '');
+/**
+ * AR mode: the camera image fills the window, mirrored, with the mesh drawn
+ * over it, and the tips of one hand (tracked with MediaPipe) touch the mesh
+ * as five fingers.
+ *
+ * MediaPipe's WASM is loaded from a CDN, matching the installed package
+ * version.
+ */
+const MEDIAPIPE_WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm';
+const HAND_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+/** MediaPipe landmark indices of the thumb, index, middle, ring and pinky tips */
+const FINGERTIP_LANDMARKS = [4, 8, 12, 16, 20];
+/** Finger ids sent to the worklet: the mouse is 0, fingertips follow */
+const MOUSE_FINGER_ID = 0;
+const fingertipId = (tip) => tip + 1;
+const N_FINGERS = 1 + FINGERTIP_LANDMARKS.length;
+/**
+ * Fingertips glide to each tracked position over the time since the
+ * previous camera frame (clamped to these bounds), so they move smoothly
+ * between frames rather than jumping
+ */
+const MIN_FINGERTIP_GLIDE_SECONDS = 0.016;
+const MAX_FINGERTIP_GLIDE_SECONDS = 0.1;
+let handLandmarkerPromise = null;
+/** Load MediaPipe's hand landmarker once, and share it */
+const getHandLandmarker = () => {
+    if (!handLandmarkerPromise) {
+        handLandmarkerPromise = FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL)
+            .then((vision) => HandLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: HAND_MODEL_URL },
+            numHands: 1,
+            runningMode: 'VIDEO',
+        }))
+            .catch((err) => {
+            // Let a later attempt retry
+            handLandmarkerPromise = null;
+            throw err;
+        });
+    }
+    return handLandmarkerPromise;
+};
 /** Radius of a drawn mass, as a fraction of the drawing's height */
 const MASS_RADIUS = 0.004;
 /**
@@ -131,11 +173,16 @@ export class PhysicalStringSimulation extends HTMLElement {
         this.reverbBuffers = new Map();
         /** Incremented on each choice, so a slow load can't replace a newer one */
         this.reverbGeneration = 0;
+        this.arSession = null;
         /** The pointer acting as the finger, while one is pressed */
         this.activePointerId = null;
+        /** Ends AR mode (set up by render()) */
+        this.stopAr = () => { };
     }
     render() {
         var _a;
+        // The shadow DOM is rebuilt below, so end any AR session using it
+        this.stopAr();
         let shadow = this.shadowRoot;
         if (!shadow) {
             shadow = this.attachShadow({ mode: 'open' });
@@ -170,6 +217,7 @@ export class PhysicalStringSimulation extends HTMLElement {
             }
 
             #finger-overlay {
+                z-index: 1;
                 position: absolute;
                 top: 0;
                 left: 0;
@@ -178,11 +226,16 @@ export class PhysicalStringSimulation extends HTMLElement {
                 pointer-events: none;
             }
 
-            #fullscreen-toggle {
+            #stage-buttons {
                 position: absolute;
                 top: 8px;
                 right: 8px;
-                z-index: 1;
+                z-index: 2;
+                display: flex;
+                gap: 8px;
+            }
+
+            #stage-buttons button {
                 padding: 4px 10px;
                 font-size: 1em;
                 cursor: pointer;
@@ -190,6 +243,57 @@ export class PhysicalStringSimulation extends HTMLElement {
                 border-radius: 4px;
                 background: rgba(255, 255, 255, 0.7);
                 color: #222;
+            }
+
+            #ar-video {
+                display: none;
+                position: absolute;
+                inset: 0;
+                width: 100%;
+                height: 100%;
+                object-fit: cover;
+                /* Mirrored, so moving your hand right moves it right on
+                   screen */
+                transform: scaleX(-1);
+            }
+
+            #ar-status {
+                display: none;
+                position: absolute;
+                left: 50%;
+                bottom: 24px;
+                transform: translateX(-50%);
+                z-index: 2;
+                padding: 6px 14px;
+                border-radius: 4px;
+                background: rgba(0, 0, 0, 0.6);
+                color: #eee;
+                font-size: 1.2em;
+                pointer-events: none;
+            }
+
+            :host(.ar) #ar-video,
+            :host(.ar) #ar-status:not(:empty) {
+                display: block;
+            }
+
+            /* AR: the camera fills the window, with the mesh over it */
+            :host(.ar) #stage {
+                position: fixed;
+                inset: 0;
+                z-index: 1000;
+                background: #000;
+            }
+
+            :host(.ar) #click-area {
+                height: 100%;
+                /* Dim the camera image a little so the mesh stands out */
+                background: rgba(0, 0, 0, 0.25);
+            }
+
+            :host(.ar) #controls,
+            :host(.ar) #fullscreen-toggle {
+                display: none;
             }
 
             /* Expanded: the drawing fills the window and the controls hide */
@@ -228,20 +332,30 @@ export class PhysicalStringSimulation extends HTMLElement {
             }
         </style>
         <div id="stage">
+            <video id="ar-video" autoplay muted playsinline></video>
             <div id="click-area"></div>
             <svg
                 id="finger-overlay"
                 viewBox="0 0 1 1"
                 preserveAspectRatio="none"
             >
-                <circle
-                    id="finger"
-                    r="${FINGER_RADIUS}"
-                    fill="rgba(0, 0, 0, 0.35)"
-                    visibility="hidden"
-                ></circle>
+                ${Array.from({ length: N_FINGERS }, (_, id) => `<circle
+                        id="finger-${id}"
+                        r="${FINGER_RADIUS}"
+                        fill="${id === MOUSE_FINGER_ID
+            ? 'rgba(0, 0, 0, 0.35)'
+            : 'rgba(255, 255, 255, 0.45)'}"
+                        stroke="${id === MOUSE_FINGER_ID ? 'none' : 'rgba(0, 0, 0, 0.5)'}"
+                        stroke-width="1"
+                        vector-effect="non-scaling-stroke"
+                        visibility="hidden"
+                    ></circle>`).join('')}
             </svg>
-            <button id="fullscreen-toggle" type="button">Full screen</button>
+            <div id="stage-buttons">
+                <button id="ar-toggle" type="button">AR</button>
+                <button id="fullscreen-toggle" type="button">Full screen</button>
+            </div>
+            <div id="ar-status"></div>
         </div>
         <div id="controls">
         <div class="control">
@@ -346,6 +460,7 @@ export class PhysicalStringSimulation extends HTMLElement {
         this.onKeyDown = (event) => {
             if (event.key === 'Escape') {
                 setExpanded(false);
+                stopAr();
             }
         };
         window.addEventListener('keydown', this.onKeyDown);
@@ -629,7 +744,7 @@ export class PhysicalStringSimulation extends HTMLElement {
         };
         // The finger: press and drag on the drawing to touch the mesh.  Only
         // one pointer acts as the finger at a time.
-        const fingerCircle = shadow.getElementById('finger');
+        const fingerCircles = Array.from({ length: N_FINGERS }, (_, id) => shadow.getElementById(`finger-${id}`));
         /** [vertical, horizontal], as fractions of the drawing's height and width */
         const toPosition = (event) => {
             const rect = clickArea.getBoundingClientRect();
@@ -638,20 +753,23 @@ export class PhysicalStringSimulation extends HTMLElement {
                 (event.clientX - rect.left) / rect.width,
             ];
         };
-        const sendFinger = (active, position) => {
+        const sendFinger = (active, position, id = MOUSE_FINGER_ID, glideSeconds) => {
             var _a;
             if ((_a = this.node) === null || _a === void 0 ? void 0 : _a.port) {
                 const message = {
                     type: 'finger',
+                    id,
                     active,
                     position,
                     radius: FINGER_RADIUS,
                     aspectRatio: this.widthToHeightRatio,
+                    glideSeconds,
                 };
                 this.node.port.postMessage(message);
             }
         };
-        const drawFinger = (position) => {
+        const drawFinger = (position, id = MOUSE_FINGER_ID) => {
+            const fingerCircle = fingerCircles[id];
             if (position === null) {
                 fingerCircle.setAttribute('visibility', 'hidden');
                 return;
@@ -698,6 +816,160 @@ export class PhysicalStringSimulation extends HTMLElement {
         clickArea.addEventListener('pointerup', release);
         clickArea.addEventListener('pointercancel', release);
         clickArea.addEventListener('lostpointercapture', release);
+        // AR mode
+        const arToggle = shadow.getElementById('ar-toggle');
+        const arVideo = shadow.getElementById('ar-video');
+        const arStatus = shadow.getElementById('ar-status');
+        /**
+         * A landmark (as fractions of the camera image) to a position on the
+         * drawing.  The image fills the drawing, cropped to cover it
+         * (`object-fit: cover`), and mirrored.
+         */
+        const landmarkToPosition = (x, y) => {
+            const rect = clickArea.getBoundingClientRect();
+            const scale = Math.max(rect.width / arVideo.videoWidth, rect.height / arVideo.videoHeight);
+            const shownWidth = arVideo.videoWidth * scale;
+            const shownHeight = arVideo.videoHeight * scale;
+            const left = (rect.width - shownWidth) / 2;
+            const top = (rect.height - shownHeight) / 2;
+            return [
+                (top + y * shownHeight) / rect.height,
+                (left + (1 - x) * shownWidth) / rect.width,
+            ];
+        };
+        const releaseFingertips = () => {
+            FINGERTIP_LANDMARKS.forEach((_, tip) => {
+                sendFinger(false, [0, 0], fingertipId(tip));
+                drawFinger(null, fingertipId(tip));
+            });
+        };
+        const stopAr = () => {
+            var _a;
+            const session = this.arSession;
+            if (!session) {
+                return;
+            }
+            session.running = false;
+            if (session.animationFrame !== null) {
+                cancelAnimationFrame(session.animationFrame);
+            }
+            (_a = session.stream) === null || _a === void 0 ? void 0 : _a.getTracks().forEach((track) => track.stop());
+            arVideo.srcObject = null;
+            this.arSession = null;
+            releaseFingertips();
+            arStatus.textContent = '';
+            this.classList.remove('ar');
+            arToggle.textContent = 'AR';
+        };
+        this.stopAr = stopAr;
+        const startAr = () => __awaiter(this, void 0, void 0, function* () {
+            var _b;
+            if (this.arSession) {
+                return;
+            }
+            const session = {
+                stream: null,
+                animationFrame: null,
+                running: true,
+            };
+            this.arSession = session;
+            setExpanded(false);
+            this.classList.add('ar');
+            arToggle.textContent = 'Exit AR';
+            // The click counts as the user interaction browsers require
+            (_b = this.audioContext) === null || _b === void 0 ? void 0 : _b.resume();
+            try {
+                arStatus.textContent = 'Starting camera…';
+                const stream = yield navigator.mediaDevices.getUserMedia({
+                    video: {
+                        facingMode: 'user',
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 },
+                    },
+                    audio: false,
+                });
+                session.stream = stream;
+                if (!session.running) {
+                    stream.getTracks().forEach((track) => track.stop());
+                    return;
+                }
+                arVideo.srcObject = stream;
+                yield arVideo.play();
+                arStatus.textContent = 'Loading hand tracking…';
+                const landmarker = yield getHandLandmarker();
+                if (!session.running) {
+                    return;
+                }
+                arStatus.textContent = 'Show your hand to the camera';
+                let lastVideoTime = -1;
+                let lastDetectionAt = null;
+                let handVisible = false;
+                const detect = () => {
+                    var _a;
+                    if (!session.running) {
+                        return;
+                    }
+                    session.animationFrame = requestAnimationFrame(detect);
+                    if (arVideo.readyState < 2 ||
+                        arVideo.currentTime === lastVideoTime) {
+                        return;
+                    }
+                    lastVideoTime = arVideo.currentTime;
+                    const now = performance.now();
+                    const result = landmarker.detectForVideo(arVideo, now);
+                    const glideSeconds = Math.min(MAX_FINGERTIP_GLIDE_SECONDS, Math.max(MIN_FINGERTIP_GLIDE_SECONDS, lastDetectionAt === null
+                        ? 0
+                        : (now - lastDetectionAt) / 1000));
+                    lastDetectionAt = now;
+                    const hand = (_a = result.landmarks) === null || _a === void 0 ? void 0 : _a[0];
+                    if (!hand) {
+                        if (handVisible) {
+                            releaseFingertips();
+                            handVisible = false;
+                            arStatus.textContent =
+                                'Show your hand to the camera';
+                        }
+                        return;
+                    }
+                    if (!handVisible) {
+                        handVisible = true;
+                        arStatus.textContent = '';
+                    }
+                    FINGERTIP_LANDMARKS.forEach((landmark, tip) => {
+                        const id = fingertipId(tip);
+                        const { x, y } = hand[landmark];
+                        const position = landmarkToPosition(x, y);
+                        const onDrawing = position[0] >= 0 &&
+                            position[0] <= 1 &&
+                            position[1] >= 0 &&
+                            position[1] <= 1;
+                        if (onDrawing) {
+                            sendFinger(true, position, id, glideSeconds);
+                            drawFinger(position, id);
+                        }
+                        else {
+                            sendFinger(false, position, id);
+                            drawFinger(null, id);
+                        }
+                    });
+                };
+                detect();
+            }
+            catch (err) {
+                console.error('AR mode failed to start', err);
+                if (session.running) {
+                    arStatus.textContent = `Couldn't start AR: ${err instanceof Error ? err.message : err}`;
+                }
+            }
+        });
+        arToggle.addEventListener('click', () => {
+            if (this.arSession) {
+                stopAr();
+            }
+            else {
+                startAr();
+            }
+        });
         const useAcc = () => {
             if (DeviceMotionEvent) {
                 window.addEventListener('devicemotion', (event) => {
@@ -744,6 +1016,10 @@ export class PhysicalStringSimulation extends HTMLElement {
     }
     connectedCallback() {
         this.render();
+    }
+    disconnectedCallback() {
+        // Don't leave the camera running
+        this.stopAr();
     }
     static get observedAttributes() {
         return [];
