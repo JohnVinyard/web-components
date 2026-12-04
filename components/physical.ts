@@ -959,11 +959,23 @@ const buildPlate = (
 };
 
 /**
+ * Where along a string its output is picked up, as a fraction of its length
+ * from one end (like a guitar's bridge pickup).
+ *
+ * Summing every mass's displacement favours the fundamental and averages away
+ * short, local events like the string buzzing against the finger.  A single
+ * point near the end hears every partial (except multiples of 1 / this, ~8),
+ * and the high-frequency detail of collisions.
+ */
+const PICKUP_POSITION = 0.12;
+
+/**
  * Springs for a single string with both ends fixed, laid out horizontally at
- * height `row`, starting at `start` and `length` long.
+ * height `row`, starting at `start` and `length` long.  Output is taken from
+ * the single mass at `PICKUP_POSITION`.
  *
  * @param stiffness k/m multiplier for every spring in the string
- * @param outputGain contribution of every mass in the string to the output
+ * @param outputGain contribution of the pickup mass to the output
  */
 const stringSprings = (
     nMasses: number,
@@ -974,6 +986,12 @@ const stringSprings = (
     stiffness: number = 1,
     outputGain: number = 1
 ): Spring[] => {
+    // The free mass nearest the pickup position
+    const pickup = Math.min(
+        nMasses - 2,
+        Math.max(1, Math.round(PICKUP_POSITION * (nMasses - 1)))
+    );
+
     const masses: Mass[] = [];
     for (let i = 0; i < nMasses; i++) {
         masses.push(
@@ -981,7 +999,7 @@ const stringSprings = (
                 `${idPrefix}${i.toString()}`,
                 new Float32Array([row, start + (i / nMasses) * length]),
                 i === 0 || i === nMasses - 1,
-                outputGain
+                i === pickup ? outputGain : 0
             )
         );
     }
@@ -1005,7 +1023,7 @@ const buildString = (
     return new SpringMesh(
         stringSprings(nMasses, 0.5, 0, 1, ''),
         kOverMForFrequency(fundamentalHz, chainEigenvalue(nMasses - 2)),
-        0.3
+        62
     );
 };
 
@@ -1030,13 +1048,6 @@ const midiToHz = (note: number): number => 440 * 2 ** ((note - 69) / 12);
  * the stability limit.
  */
 const HARP_PARTIAL_CEILING_HZ = 7800;
-
-/**
- * Pitch at which a harp string's output gain is 1.  A string's (summed
- * displacement) output is proportional to 1 / fundamental, so each string's
- * gain is its fundamental / this, to make them equally loud.
- */
-const HARP_REFERENCE_HZ = 262;
 
 /**
  * A harp: `nStrings` strings tuned in equal temperament to successive notes of
@@ -1085,14 +1096,14 @@ const buildHarp = (
                 0.05,
                 0.9 - 0.7 * position,
                 `string${i}_`,
-                stiffness,
-                hz / HARP_REFERENCE_HZ
+                stiffness
             )
         );
     });
 
-    // Each string's stiffness already holds its own k/m
-    return new SpringMesh(springs, 1, 0.7);
+    // Each string's stiffness already holds its own k/m.  A pluck's pickup
+    // output is about the same on every string, so no per-string gain.
+    return new SpringMesh(springs, 1, 30);
 };
 
 interface ForceInjectionEvent {
