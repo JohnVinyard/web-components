@@ -1072,8 +1072,6 @@ const buildHarp = (
         notes.push(lowestNote + 12 * octave + scale[i % scale.length]);
     }
 
-    const lowestHz = midiToHz(notes[0]);
-    const highestHz = midiToHz(notes[notes.length - 1]);
     const top = 0.05;
     const height = 0.9;
 
@@ -1083,11 +1081,10 @@ const buildHarp = (
         const nFree = Math.max(1, Math.floor(HARP_PARTIAL_CEILING_HZ / hz));
         const stiffness = kOverMForFrequency(hz, chainEigenvalue(nFree));
 
-        // 0 for the lowest string, 1 for the highest
-        const position =
-            nStrings > 1
-                ? Math.log(hz / lowestHz) / Math.log(highestHz / lowestHz)
-                : 0;
+        // 0 for the lowest string, 1 for the highest.  Evenly spaced by
+        // string, not by pitch, since a scale's steps are uneven (whole and
+        // half steps).
+        const position = nStrings > 1 ? i / (nStrings - 1) : 0;
 
         springs.push(
             ...stringSprings(

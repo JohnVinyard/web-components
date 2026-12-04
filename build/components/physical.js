@@ -802,8 +802,6 @@ const buildHarp = (nStrings = 36, lowestNote = 36, scale = SCALES.major) => {
         const octave = Math.floor(i / scale.length);
         notes.push(lowestNote + 12 * octave + scale[i % scale.length]);
     }
-    const lowestHz = midiToHz(notes[0]);
-    const highestHz = midiToHz(notes[notes.length - 1]);
     const top = 0.05;
     const height = 0.9;
     const springs = [];
@@ -811,10 +809,10 @@ const buildHarp = (nStrings = 36, lowestNote = 36, scale = SCALES.major) => {
         const hz = midiToHz(note);
         const nFree = Math.max(1, Math.floor(HARP_PARTIAL_CEILING_HZ / hz));
         const stiffness = kOverMForFrequency(hz, chainEigenvalue(nFree));
-        // 0 for the lowest string, 1 for the highest
-        const position = nStrings > 1
-            ? Math.log(hz / lowestHz) / Math.log(highestHz / lowestHz)
-            : 0;
+        // 0 for the lowest string, 1 for the highest.  Evenly spaced by
+        // string, not by pitch, since a scale's steps are uneven (whole and
+        // half steps).
+        const position = nStrings > 1 ? i / (nStrings - 1) : 0;
         springs.push(...stringSprings(nFree + 2, top + height * (1 - position), 0.05, 0.9 - 0.7 * position, `string${i}_`, stiffness));
     });
     // Each string's stiffness already holds its own k/m.  A pluck's pickup
