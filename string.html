@@ -4,37 +4,117 @@
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>String Simulation</title>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+        <link
+            id="physical-string-sim-fonts"
+            rel="stylesheet"
+            href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100,400;100,600;100,700;125,700;125,900&display=swap"
+        />
         <script src="build/components/bundle.js"></script>
         <style>
-            body {
-                font-family: Arial, Helvetica, sans-serif;
-                background-color: #111;
-                margin-top: 50px;
+            /* Bauhaus prints style: paper and ink, Archivo */
+            :root {
+                color-scheme: light dark;
+                --bg: light-dark(#f4ecd9, #191715);
+                --ink: light-dark(#1d1b19, #f1e8d3);
+                --soft: light-dark(#5f574a, #b9af9b);
+                --petrol: light-dark(#0f5e86, #6fb3d9);
             }
+
             * {
+                box-sizing: border-box;
                 -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
             }
 
-            #container {
-                overflow: hidden;
+            body {
+                margin: 0;
+                background: var(--bg);
+                color: var(--ink);
+                font: 16px/1.6 Archivo, system-ui, sans-serif;
+                overflow-x: clip;
             }
 
-            p {
-                margin-left: 15vw;
-                margin-right: 15vw;
+            .band {
+                padding: clamp(28px, 4vw, 64px) max(5vw, 16px);
+            }
+
+            .wrap {
+                max-width: 1240px;
+                margin: 0 auto;
+            }
+
+            .series {
+                margin: 0 0 8px;
+                font-size: 13px;
+                font-weight: 600;
+                line-height: 1.4;
+                letter-spacing: 0.04em;
+                text-transform: uppercase;
+                color: var(--soft);
+            }
+
+            h1 {
+                margin: 0;
+                font-family: Archivo, system-ui, sans-serif;
+                font-stretch: 125%;
+                font-weight: 900;
+                text-transform: uppercase;
+                letter-spacing: 0.01em;
+                line-height: 1.05;
+                font-size: clamp(36px, 5.4vw, 52px);
+                text-wrap: balance;
+            }
+
+            .lede {
+                margin: 12px 0 0;
+                max-width: 62ch;
+                color: var(--soft);
+            }
+
+            .lede a {
+                color: var(--petrol);
+                font-weight: 600;
+            }
+
+            .lede a:focus-visible {
+                outline: 3px solid #3b3a9e;
+                outline-offset: 2px;
+            }
+
+            main.band {
+                padding-top: 0;
             }
         </style>
     </head>
 
     <body>
-        <div id="container">
-            <physical-string-sim></physical-string-sim>
-        </div>
-        <p style="color: white; font-size: 1em;">
-            This web audio toy is part of my research into 
-            <a href="https://blog.cochlea.xyz/sparse-interpretable-audio-codec-paper.html">sparse representations of musical audio</a>
-            and the decomposition of audio signals into <a href="https://blog.cochlea.xyz/rnn.html">systems of resonances and sparse control signals.</a>
-            Code can be found <a href="https://github.com/JohnVinyard/web-components/blob/main/components/physical.ts">here</a>.
-        </p>
+        <header class="band">
+            <div class="wrap">
+                <p class="series">Web audio toy</p>
+                <h1>String simulation</h1>
+                <p class="lede">
+                    This web audio toy is part of my research into
+                    <a
+                        href="https://blog.cochlea.xyz/sparse-interpretable-audio-codec-paper.html"
+                        >sparse representations of musical audio</a
+                    >
+                    and the decomposition of audio signals into
+                    <a href="https://blog.cochlea.xyz/rnn.html"
+                        >systems of resonances and sparse control signals.</a
+                    >
+                    Code can be found
+                    <a
+                        href="https://github.com/JohnVinyard/web-components/blob/main/components/physical.ts"
+                        >here</a
+                    >.
+                </p>
+            </div>
+        </header>
+        <main class="band">
+            <div class="wrap">
+                <physical-string-sim></physical-string-sim>
+            </div>
+        </main>
     </body>
 </html>

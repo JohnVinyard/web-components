@@ -19,6 +19,29 @@ const pointsEqual = (p1, p2) => {
 const MODEL_TYPES = ['string', 'plate', 'random', 'harp'];
 const DEFAULT_MODEL = 'string';
 const MODEL_QUERY_PARAM = 'model';
+const MODEL_LABELS = {
+    string: 'String',
+    plate: 'Plate',
+    random: 'Random',
+    harp: 'Harp',
+};
+/**
+ * The style's typeface (Archivo, normal and expanded widths).  Fonts only
+ * load from the document, not a shadow root, so this is added to the page's
+ * head once.
+ */
+const FONT_STYLESHEET_ID = 'physical-string-sim-fonts';
+const FONT_STYLESHEET_URL = 'https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100,400;100,600;100,700;125,700;125,900&display=swap';
+const loadFonts = () => {
+    if (document.getElementById(FONT_STYLESHEET_ID)) {
+        return;
+    }
+    const link = document.createElement('link');
+    link.id = FONT_STYLESHEET_ID;
+    link.rel = 'stylesheet';
+    link.href = FONT_STYLESHEET_URL;
+    document.head.appendChild(link);
+};
 const isModelType = (value) => MODEL_TYPES.indexOf(value) !== -1;
 /** The model named in the current URL, or the default */
 const modelFromUrl = () => {
@@ -91,15 +114,19 @@ const reverbLabel = (file) => file.replace(/\.wav$/, '');
 /**
  * AR mode: the camera image fills the window, mirrored, with the mesh drawn
  * over it, and the tips of one hand (tracked with MediaPipe) touch the mesh
- * as five fingers.
+ * as fingers (for now, just the index fingertip).
  *
  * MediaPipe's WASM is loaded from a CDN, matching the installed package
  * version.
  */
 const MEDIAPIPE_WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm';
 const HAND_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
-/** MediaPipe landmark indices of the thumb, index, middle, ring and pinky tips */
-const FINGERTIP_LANDMARKS = [4, 8, 12, 16, 20];
+/**
+ * MediaPipe landmark indices of the tracked fingertips: just the index
+ * finger for now.  (The thumb, middle, ring and pinky tips are 4, 12, 16 and
+ * 20; the worklet accepts up to five fingertips.)
+ */
+const FINGERTIP_LANDMARKS = [8];
 /** Finger ids sent to the worklet: the mouse is 0, fingertips follow */
 const MOUSE_FINGER_ID = 0;
 const fingertipId = (tip) => tip + 1;
@@ -189,12 +216,111 @@ export class PhysicalStringSimulation extends HTMLElement {
         }
         shadow.innerHTML = `
         <style>
-            body {
-                overflow: hidden;
+            /* Bauhaus prints: the simulation is a framed screen-print (series
+               line, wide title, art field, ruled data footer) on paper, with
+               the controls as a plain form beneath it */
+            :host {
+                color-scheme: light dark;
+                --bg: light-dark(#f4ecd9, #191715);
+                --ink: light-dark(#1d1b19, #f1e8d3);
+                --soft: light-dark(#5f574a, #b9af9b);
+                --line: light-dark(#d9ccb0, #36322c);
+                --panel: light-dark(#ebe0c6, #211f1c);
+                --paper: #efe4cc;
+                --k: #1d1b19;
+                --pine: #1f6b45;
+                --petrol: #0f5e86;
+                --verm: #e4482a;
+                --blush: #f2a3b8;
+                --saffron: #f0b51e;
+                --plum: #6b1f3a;
+                --indigo: #3b3a9e;
+
+                display: block;
+                color: var(--ink);
+                font: 16px/1.6 Archivo, system-ui, sans-serif;
             }
 
+            /* Each model's art field: one of the palette's clashing pairs */
             #stage {
                 position: relative;
+                --field: var(--petrol);
+                --mark: var(--verm);
+                --hit: var(--saffron);
+            }
+            #stage[data-model='plate'] {
+                --field: var(--pine);
+                --mark: var(--blush);
+                --hit: var(--saffron);
+            }
+            #stage[data-model='random'] {
+                --field: var(--plum);
+                --mark: var(--saffron);
+                --hit: var(--blush);
+            }
+            #stage[data-model='harp'] {
+                --field: var(--indigo);
+                --mark: var(--blush);
+                --hit: var(--saffron);
+            }
+
+            .print {
+                margin: 0;
+                background: var(--paper);
+                color: var(--k);
+                padding: clamp(14px, 3vw, 36px) clamp(14px, 3vw, 36px)
+                    clamp(12px, 2.4vw, 28px);
+                border: 6px solid #d9c49a;
+                box-shadow: 0 1px 0 rgba(0, 0, 0, 0.08),
+                    0 10px 24px -12px rgba(0, 0, 0, 0.35);
+            }
+
+            .print .hd {
+                display: flex;
+                justify-content: space-between;
+                gap: 16px;
+                font-size: 13px;
+                font-weight: 600;
+                line-height: 1.4;
+                letter-spacing: 0.04em;
+                text-transform: uppercase;
+            }
+
+            .print .sub {
+                font-size: 12px;
+                opacity: 0.7;
+                margin: 2px 0 8px;
+            }
+
+            .print h2 {
+                font-family: Archivo, system-ui, sans-serif;
+                font-stretch: 125%;
+                font-weight: 900;
+                text-transform: uppercase;
+                letter-spacing: 0.02em;
+                line-height: 1.05;
+                font-size: clamp(28px, 5vw, 52px);
+                margin: 0 0 clamp(12px, 2vw, 24px);
+            }
+
+            .print .ft {
+                display: grid;
+                grid-template-columns: 1fr auto;
+                gap: 16px;
+                align-items: center;
+                margin-top: clamp(12px, 2vw, 24px);
+                padding-top: clamp(8px, 1.4vw, 16px);
+                border-top: 1px solid var(--k);
+                font-size: 13px;
+                font-weight: 600;
+                line-height: 1.4;
+                letter-spacing: 0.04em;
+                text-transform: uppercase;
+            }
+
+            .print .ft svg {
+                width: 30px;
+                height: 30px;
             }
 
             #click-area {
@@ -206,14 +332,24 @@ export class PhysicalStringSimulation extends HTMLElement {
                 touch-action: none;
                 user-select: none;
                 -webkit-user-select: none;
-                background-color: #e6bfdb;
                 position: relative;
-                background: rgb(217,193,217);
-                background: linear-gradient(0deg, rgba(217,193,217,1) 0%, rgba(233,219,233,1) 75%);
+                background: var(--field);
             }
 
             #click-area svg {
                 display: block;
+            }
+
+            #click-area line {
+                stroke: var(--mark);
+            }
+
+            #click-area circle {
+                fill: var(--mark);
+            }
+
+            #click-area circle.struck {
+                fill: var(--hit);
             }
 
             #finger-overlay {
@@ -226,23 +362,45 @@ export class PhysicalStringSimulation extends HTMLElement {
                 pointer-events: none;
             }
 
+            #finger-overlay circle {
+                fill: color-mix(in srgb, var(--paper) 55%, transparent);
+                stroke: var(--k);
+            }
+
             #stage-buttons {
                 position: absolute;
-                top: 8px;
-                right: 8px;
+                top: 12px;
+                right: 12px;
                 z-index: 2;
                 display: flex;
                 gap: 8px;
             }
 
-            #stage-buttons button {
-                padding: 4px 10px;
-                font-size: 1em;
+            .btn {
+                font: 700 13px Archivo, system-ui, sans-serif;
+                font-stretch: 125%;
+                text-transform: uppercase;
+                letter-spacing: 0.02em;
+                min-height: 44px;
+                padding: 0 16px;
+                border-radius: 2px;
+                border: 1.5px solid var(--k);
+                background: var(--paper);
+                color: var(--k);
                 cursor: pointer;
-                border: 1px solid #888;
-                border-radius: 4px;
-                background: rgba(255, 255, 255, 0.7);
-                color: #222;
+                transition: filter 0.15s, transform 0.15s;
+            }
+
+            .btn:hover {
+                filter: brightness(1.05);
+                transform: translateY(-1px);
+            }
+
+            button:focus-visible,
+            select:focus-visible,
+            input:focus-visible {
+                outline: 3px solid var(--indigo);
+                outline-offset: 2px;
             }
 
             #ar-video {
@@ -264,11 +422,12 @@ export class PhysicalStringSimulation extends HTMLElement {
                 bottom: 24px;
                 transform: translateX(-50%);
                 z-index: 2;
-                padding: 6px 14px;
-                border-radius: 4px;
-                background: rgba(0, 0, 0, 0.6);
-                color: #eee;
-                font-size: 1.2em;
+                padding: 8px 16px;
+                border-radius: 2px;
+                background: var(--k);
+                color: var(--paper);
+                font-size: 15px;
+                font-weight: 600;
                 pointer-events: none;
             }
 
@@ -311,127 +470,262 @@ export class PhysicalStringSimulation extends HTMLElement {
                 display: none;
             }
 
-            label {
-                color: #eee;
+            #controls {
+                display: grid;
+                grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+                gap: 28px 40px;
+                margin-top: 32px;
+                padding: clamp(20px, 3vw, 32px);
+                background: var(--panel);
+                border-top: 1.5px solid var(--ink);
             }
 
-            .control {
-                margin-top: 15px;
-                margin-left: 15vw;
-                margin-right: 15vw;
-                width: 60vw;
-                font-size: 2em;
+            @media (max-width: 760px) {
+                #controls {
+                    grid-template-columns: minmax(0, 1fr);
+                }
             }
-            .control input, .control select {
-                width: 100%;
+
+            .group h3 {
+                margin: 0 0 16px;
+                font-family: Archivo, system-ui, sans-serif;
+                font-stretch: 125%;
+                font-weight: 900;
+                font-size: 16px;
+                line-height: 1.05;
+                letter-spacing: 0.02em;
+                text-transform: uppercase;
+            }
+
+            .group .fields {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+                gap: 20px 32px;
+            }
+
+            label {
+                display: block;
+                font-weight: 600;
+                margin-bottom: 6px;
+            }
+
+            #reverb-status {
+                font-weight: 400;
+                color: var(--soft);
             }
 
             select {
-                font-size: 1.2em;
-                padding: 5px;
+                width: 100%;
+                font: 16px Archivo, system-ui, sans-serif;
+                min-height: 46px;
+                padding: 0 12px;
+                border-radius: 2px;
+                border: 1.5px solid var(--ink);
+                background: var(--bg);
+                color: var(--ink);
+            }
+
+            select:disabled {
+                opacity: 0.6;
+            }
+
+            input[type='range'] {
+                width: 100%;
+                min-height: 32px;
+                margin: 0;
+                accent-color: var(--pine);
+            }
+
+            /* The accelerometer checkbox as a toggle switch */
+            .tg {
+                display: flex;
+                align-items: center;
+                gap: 12px;
+                cursor: pointer;
+                font-weight: 600;
+                margin: 0;
+                align-self: end;
+                min-height: 46px;
+            }
+
+            .tg input {
+                appearance: none;
+                -webkit-appearance: none;
+                flex: none;
+                width: 54px;
+                height: 30px;
+                border-radius: 999px;
+                background: var(--line);
+                position: relative;
+                cursor: pointer;
+                margin: 0;
+                transition: background 0.2s;
+            }
+
+            .tg input::after {
+                content: '';
+                position: absolute;
+                top: 3px;
+                left: 3px;
+                width: 24px;
+                height: 24px;
+                border-radius: 50%;
+                background: #fff;
+                transition: left 0.2s;
+            }
+
+            .tg input:checked {
+                background: var(--pine);
+            }
+
+            .tg input:checked::after {
+                left: 27px;
+                background: var(--blush);
+            }
+
+            @media (prefers-reduced-motion: reduce) {
+                * {
+                    transition: none !important;
+                }
             }
         </style>
-        <div id="stage">
-            <video id="ar-video" autoplay muted playsinline></video>
-            <div id="click-area"></div>
-            <svg
-                id="finger-overlay"
-                viewBox="0 0 1 1"
-                preserveAspectRatio="none"
-            >
-                ${Array.from({ length: N_FINGERS }, (_, id) => `<circle
-                        id="finger-${id}"
-                        r="${FINGER_RADIUS}"
-                        fill="${id === MOUSE_FINGER_ID
-            ? 'rgba(0, 0, 0, 0.35)'
-            : 'rgba(255, 255, 255, 0.45)'}"
-                        stroke="${id === MOUSE_FINGER_ID ? 'none' : 'rgba(0, 0, 0, 0.5)'}"
-                        stroke-width="1"
-                        vector-effect="non-scaling-stroke"
-                        visibility="hidden"
-                    ></circle>`).join('')}
-            </svg>
-            <div id="stage-buttons">
-                <button id="ar-toggle" type="button">AR</button>
-                <button id="fullscreen-toggle" type="button">Full screen</button>
+        <figure class="print">
+            <div class="hd">
+                <span>Physical models</span>
+                <span id="series-number"></span>
             </div>
-            <div id="ar-status"></div>
-        </div>
+            <div class="sub">Spring–mass synthesis</div>
+            <h2 id="model-title"></h2>
+            <div id="stage">
+                <video id="ar-video" autoplay muted playsinline></video>
+                <div id="click-area"></div>
+                <svg
+                    id="finger-overlay"
+                    viewBox="0 0 1 1"
+                    preserveAspectRatio="none"
+                >
+                    ${Array.from({ length: N_FINGERS }, (_, id) => `<circle
+                            id="finger-${id}"
+                            r="${FINGER_RADIUS}"
+                            stroke-width="1"
+                            vector-effect="non-scaling-stroke"
+                            visibility="hidden"
+                        ></circle>`).join('')}
+                </svg>
+                <div id="stage-buttons">
+                    <button id="ar-toggle" class="btn" type="button">AR</button>
+                    <button id="fullscreen-toggle" class="btn" type="button">
+                        Full screen
+                    </button>
+                </div>
+                <div id="ar-status"></div>
+            </div>
+            <div class="ft">
+                <span id="mesh-stats"></span>
+                <svg viewBox="0 0 30 30" aria-hidden="true">
+                    <circle
+                        cx="15"
+                        cy="15"
+                        r="7"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                    />
+                    <ellipse
+                        cx="15"
+                        cy="15"
+                        rx="13"
+                        ry="5"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        transform="rotate(-25 15 15)"
+                    />
+                </svg>
+            </div>
+        </figure>
         <div id="controls">
-        <div class="control">
-            <label for="model-type">Model Type</label>
-            <select name="model-type" id="model-type" disabled>
-                <option value="string" selected>String</option>
-                <option value="plate">Plate</option>
-                <option value="random">Random</option>
-                <option value="harp">Harp</option>
-            </select>
-        </div>
-        <div class="control">
-            <label for="tension-slider">Tension</label>
-            <input 
-                type="range" 
-                name="tension-slider" 
-                id="tension-slider" 
-                value="0.5"
-                min="0.01"
-                max="5"
-                step="0.001"
-            />
-        </div>
-        <div class="control">
-            <label for="mass-slider">Mass</label>
-            <input 
-                type="range" 
-                name="mass-slider" 
-                id="mass-slider" 
-                value="10"
-                min="2"
-                max="100"
-                step="1"
-            />
-        </div>
-        <div class="control">
-            <label for="damping-slider">Resonance</label>
-            <input 
-                type="range" 
-                name="damping-slider" 
-                id="damping-slider" 
-                value="0.9998"
-                min="0.998"
-                max="0.9999"
-                step="0.0001"
-            />
-        </div>
-        <div class="control">
-            <label for="reverb-select">
-                Reverb <span id="reverb-status"></span>
-            </label>
-            <select name="reverb-select" id="reverb-select" disabled>
-                <option value="" selected>None</option>
-                ${REVERB_FILES.map((file) => `<option value="${file}">${reverbLabel(file)}</option>`).join('')}
-            </select>
-        </div>
-        <div class="control">
-            <label for="reverb-mix-slider">Reverb Wet/Dry</label>
-            <input
-                type="range"
-                name="reverb-mix-slider"
-                id="reverb-mix-slider"
-                value="${this.reverbMix}"
-                min="0"
-                max="1"
-                step="0.01"
-            />
-        </div>
-        <div class="control">
-            <label for="use-accelerometer">Use Accelerometer</label>
-            <input 
-                type="checkbox"
-                id="use-accelerometer" 
-                name="use-accelerometer"
-            />
-        </div>
+            <section class="group" aria-labelledby="instrument-heading">
+                <h3 id="instrument-heading">Instrument</h3>
+                <div class="fields">
+                    <div class="control">
+                        <label for="model-type">Model</label>
+                        <select name="model-type" id="model-type" disabled>
+                            ${MODEL_TYPES.map((model) => `<option value="${model}">${MODEL_LABELS[model]}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="control">
+                        <label for="tension-slider">Tension</label>
+                        <input
+                            type="range"
+                            name="tension-slider"
+                            id="tension-slider"
+                            value="0.5"
+                            min="0.01"
+                            max="5"
+                            step="0.001"
+                        />
+                    </div>
+                    <div class="control">
+                        <label for="mass-slider">Mass</label>
+                        <input
+                            type="range"
+                            name="mass-slider"
+                            id="mass-slider"
+                            value="10"
+                            min="2"
+                            max="100"
+                            step="1"
+                        />
+                    </div>
+                    <div class="control">
+                        <label for="damping-slider">Resonance</label>
+                        <input
+                            type="range"
+                            name="damping-slider"
+                            id="damping-slider"
+                            value="0.9998"
+                            min="0.998"
+                            max="0.9999"
+                            step="0.0001"
+                        />
+                    </div>
+                    <label class="control tg" for="use-accelerometer">
+                        <input
+                            type="checkbox"
+                            id="use-accelerometer"
+                            name="use-accelerometer"
+                        />
+                        Use accelerometer
+                    </label>
+                </div>
+            </section>
+            <section class="group" aria-labelledby="room-heading">
+                <h3 id="room-heading">Room</h3>
+                <div class="fields">
+                    <div class="control">
+                        <label for="reverb-select">
+                            Reverb <span id="reverb-status"></span>
+                        </label>
+                        <select name="reverb-select" id="reverb-select" disabled>
+                            <option value="" selected>None</option>
+                            ${REVERB_FILES.map((file) => `<option value="${file}">${reverbLabel(file)}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="control">
+                        <label for="reverb-mix-slider">Reverb wet/dry</label>
+                        <input
+                            type="range"
+                            name="reverb-mix-slider"
+                            id="reverb-mix-slider"
+                            value="${this.reverbMix}"
+                            min="0"
+                            max="1"
+                            step="0.01"
+                        />
+                    </div>
+                </div>
+            </section>
         </div>
         `;
         const clickArea = shadow.getElementById('click-area');
@@ -464,23 +758,28 @@ export class PhysicalStringSimulation extends HTMLElement {
             }
         };
         window.addEventListener('keydown', this.onKeyDown);
+        const stage = shadow.getElementById('stage');
+        const modelTitle = shadow.getElementById('model-title');
+        const seriesNumber = shadow.getElementById('series-number');
+        const meshStats = shadow.getElementById('mesh-stats');
         /** Draw the mesh whenever the worklet reports it */
         const listenForMesh = (node) => {
             node.port.onmessage = (event) => {
+                var _a, _b;
                 const { masses, springs, struck } = event.data;
                 this.mostRecentlyStruck = struck;
                 const ratio = this.widthToHeightRatio;
+                // Colours come from the model's art field (see the styles)
                 const elements = masses.map((m) => {
                     const x = m.position[1];
                     const y = m.position[0];
-                    const fill = struck && pointsEqual(struck, m.position)
-                        ? 'black'
-                        : '#55aa44';
-                    return `<circle
+                    const struckClass = struck && pointsEqual(struck, m.position)
+                        ? ' class="struck"'
+                        : '';
+                    return `<circle${struckClass}
                             cx="${x}"
                             cy="${y}"
                             r="${MASS_RADIUS}"
-                            fill="${fill}"
                             transform="${compensateForAspectRatio(x, y, ratio)}"
                             ></circle>`;
                 });
@@ -491,7 +790,6 @@ export class PhysicalStringSimulation extends HTMLElement {
 
                             y1="${s.m1[0]}"
                             y2="${s.m2[0]}" 
-                            stroke="#55aa44"
                             stroke-width="${SPRING_STROKE_PX}"
                             vector-effect="non-scaling-stroke"
                             ></line>
@@ -505,10 +803,11 @@ export class PhysicalStringSimulation extends HTMLElement {
                         preserveAspectRatio="none"
                     >
 
-                        ${elements.join('')}
                         ${lines.join('')}
+                        ${elements.join('')}
                     </svg>
                 `;
+                meshStats.textContent = `${masses.length.toLocaleString('en-US')} masses · ${springs.length.toLocaleString('en-US')} springs · ${((_b = (_a = this.audioContext) === null || _a === void 0 ? void 0 : _a.sampleRate) !== null && _b !== void 0 ? _b : 22050).toLocaleString('en-US')} Hz`;
             };
         };
         /**
@@ -686,9 +985,16 @@ export class PhysicalStringSimulation extends HTMLElement {
                 this.node.port.postMessage(message);
             }
         };
+        /** Title the print, and colour its art field, for `model` */
+        const showModel = (model) => {
+            modelTitle.textContent = MODEL_LABELS[model];
+            seriesNumber.textContent = `${String(MODEL_TYPES.indexOf(model) + 1).padStart(2, '0')} / ${String(MODEL_TYPES.length).padStart(2, '0')}`;
+            stage.dataset.model = model;
+        };
         modelTypeSelect.addEventListener('change', (event) => {
             const target = event.target;
             const model = target.value;
+            showModel(model);
             sendModel(model);
             if (modelFromUrl() !== model) {
                 window.history.pushState({ model }, '', urlForModel(model));
@@ -697,6 +1003,7 @@ export class PhysicalStringSimulation extends HTMLElement {
         // Show the model named in the URL; setUpAudio() sends it to the
         // worklet once that's ready
         modelTypeSelect.value = modelFromUrl();
+        showModel(modelFromUrl());
         if (window.location.href !== urlForModel(modelFromUrl())) {
             // e.g. an unrecognized model; fall back to the default's URL
             window.history.replaceState({ model: modelFromUrl() }, '', urlForModel(modelFromUrl()));
@@ -708,6 +1015,7 @@ export class PhysicalStringSimulation extends HTMLElement {
         this.onPopState = () => {
             const model = modelFromUrl();
             modelTypeSelect.value = model;
+            showModel(model);
             sendModel(model);
         };
         window.addEventListener('popstate', this.onPopState);
@@ -1015,6 +1323,7 @@ export class PhysicalStringSimulation extends HTMLElement {
         }
     }
     connectedCallback() {
+        loadFonts();
         this.render();
     }
     disconnectedCallback() {
