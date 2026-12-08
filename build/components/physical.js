@@ -34,6 +34,11 @@
  * The tension and mass sliders scale that k/m relative to their default
  * positions, and the result is capped below the mesh's stability limit.
  *
+ * Bowing
+ * ------
+ * Fingers can bow the mesh instead of plucking it (see `SpringMesh.bow`).  The
+ * rest of this comment is about plucking.
+ *
  * Finger contact
  * --------------
  * A finger (the mouse, while pressed) is a disk that follows the pointer
@@ -143,13 +148,17 @@ class Mass {
      * @param outputGain how much this mass's displacement contributes to the
      * audio output
      * @param weight multiplier on the mesh's mass, for this mass alone
+     * @param bowPitch sets how fast the bow moves at this mass (see
+     * `SpringMesh.bow`): the fundamental for strings, and higher for surfaces,
+     * which spread the bow's energy over many masses
      */
-    constructor(id, position, fixed = false, outputGain = 1, weight = 1) {
+    constructor(id, position, fixed = false, outputGain = 1, weight = 1, bowPitch = 100) {
         this.id = id;
         this.position = position;
         this.fixed = fixed;
         this.outputGain = outputGain;
         this.weight = weight;
+        this.bowPitch = bowPitch;
     }
 }
 /**
@@ -170,12 +179,33 @@ class Spring {
  * tracked fingertips
  */
 const MAX_FINGERS = 6;
+/**
+ * Peak-to-peak size of the bowed motion, as a fraction of the drawing's
+ * height, when the finger moves one drawing height per second
+ */
+const BOW_DISPLACEMENT = 0.05;
+/** Finger speeds above this (drawing heights per second) bow no harder */
+const MAX_BOW_SPEED = 2;
+/**
+ * Bow friction when sticking, relative to the force needed to move the string
+ * at the bow's speed.  Too low and the string slips constantly; too high and
+ * it's crushed into a rasp.
+ */
+const BOW_PRESSURE = 1.5;
+/** Friction left when slipping fast, as a fraction of sticking friction */
+const BOW_SLIDING_FRICTION = 0.1;
+/** Slip speed (relative to the bow's) over which friction falls off */
+const BOW_FRICTION_FALLOFF = 4;
+/** Time constant for smoothing the finger's speed between its updates */
+const BOW_SPEED_SMOOTHING_SECONDS = 0.05;
 /** One finger's contact state with each segment of a mesh */
 class FingerContact {
     constructor(nSegments) {
         this.nCandidates = 0;
         /** The finger's press count when `state` was last reset */
         this.pressCount = -1;
+        /** The mass being bowed, or -1 */
+        this.bowed = -1;
         this.state = new Uint8Array(nSegments);
         this.candidates = new Int32Array(nSegments);
     }
@@ -201,6 +231,9 @@ class Finger {
         this.aspectRatio = 1;
         /** Incremented on each new press, so meshes can reset contact state */
         this.pressCount = 0;
+        /** Smoothed on-screen speed, in drawing heights per sample */
+        this.speed = 0;
+        this.speedSmoothing = 1 - Math.exp(-1 / (BOW_SPEED_SMOOTHING_SECONDS * sampleRate));
         /** Samples left until the finger reaches its latest reported position */
         this.remaining = 0;
     }
@@ -219,6 +252,7 @@ class Finger {
             this.pressCount += 1;
             this.p0 = position[0];
             this.p1 = position[1];
+            this.speed = 0;
             this.stop();
             return;
         }
@@ -229,6 +263,9 @@ class Finger {
     }
     /** Advance one sample */
     step() {
+        const s1 = this.v1 * this.aspectRatio;
+        const speed = Math.sqrt(this.v0 * this.v0 + s1 * s1);
+        this.speed += this.speedSmoothing * (speed - this.speed);
         if (this.remaining > 0) {
             this.p0 += this.v0;
             this.p1 += this.v1;
@@ -391,6 +428,7 @@ class SpringMesh {
         for (const i of free) {
             maxEigenvalue = Math.max(maxEigenvalue, (diagonal[i] + offDiagonal[i]) * this.inverseWeight[i]);
         }
+        this.impedance = diagonal.map((k, i) => Math.sqrt(2 * k * this.masses[i].weight));
         // Leave room in the budget for the finger's contact stiffness
         this.maxKOverM =
             maxEigenvalue > 0
@@ -554,6 +592,70 @@ class SpringMesh {
         }
         contact.nCandidates = count;
     }
+    /** Index of the free mass whose rest position is nearest to the finger */
+    findBowed(finger) {
+        const { freeIndices, restX, restY } = this;
+        let smallest = Infinity;
+        let nearest = -1;
+        for (let q = 0; q < freeIndices.length; q++) {
+            const i = freeIndices[q];
+            const d0 = restX[i] - finger.p0;
+            const d1 = (restY[i] - finger.p1) * finger.aspectRatio;
+            const distance = d0 * d0 + d1 * d1;
+            if (distance < smallest) {
+                smallest = distance;
+                nearest = i;
+            }
+        }
+        return nearest;
+    }
+    /**
+     * Bow one mass for the current sample.  Call after all other forces have
+     * been accumulated.
+     *
+     * The bow moves steadily along the audible (x) axis, at a speed set by the
+     * finger's speed in any direction, so a string can be bowed by dragging
+     * along it.  Friction carries the mass along with the bow (sticking) until
+     * the mesh pulls back harder than friction can hold; then the mass slips
+     * back, and friction drops, until the bow catches it again.  That makes a
+     * sawtooth-like motion, timed by waves returning through the mesh, so it
+     * locks to the mesh's own pitch.
+     *
+     * Bow speed is proportional to the mass's `bowPitch`, so high strings move as
+     * far as low ones.  Friction is proportional to bow speed, so a faster
+     * stroke is louder, and a bow at rest lets the mesh ring.
+     *
+     * Friction never does more than bring the mass to the bow's speed, so it
+     * can't make the simulation unstable.
+     */
+    bow(finger, i) {
+        const speed = Math.min(finger.speed, MAX_BOW_SPEED / sampleRate);
+        const bowVelocity = speed * BOW_DISPLACEMENT * this.masses[i].bowPitch;
+        if (bowVelocity <= 0) {
+            return;
+        }
+        const weight = this.masses[i].weight;
+        const sticking = BOW_PRESSURE *
+            this.impedance[i] *
+            Math.sqrt(this.kOverM) *
+            bowVelocity;
+        // The force that would make the mass move with the bow
+        const slip = bowVelocity - this.vx[i] - this.ax[i] / weight;
+        const needed = slip * weight;
+        if (Math.abs(needed) <= sticking) {
+            this.ax[i] += needed;
+        }
+        else {
+            const friction = sticking *
+                (BOW_SLIDING_FRICTION +
+                    (1 - BOW_SLIDING_FRICTION) /
+                        (1 +
+                            Math.abs(slip) /
+                                (BOW_FRICTION_FALLOFF * bowVelocity)));
+            this.ax[i] += slip > 0 ? friction : -friction;
+        }
+        this.struckIndex = i;
+    }
     /**
      * Push the segments that one finger touches during the current sample.
      * Distances are measured on screen (in units of the drawing's height), so
@@ -657,14 +759,21 @@ class SpringMesh {
      * total x displacement of all masses, weighted by their output gains,
      * high-passed and soft-clipped, into it
      */
-    render(output, fingers) {
+    render(output, fingers, excitation = 'pluck') {
         const { restX, restY, ux, uy, vx, vy, ax, ay, springA, springB, springK, groundIndices, groundK, freeIndices, inverseWeight, outputGain, outputScale, dcCoefficient, } = this;
         const damping = 1 - (1 - this.damping) * this.lossScale;
         const nSprings = springA.length;
         const nGround = groundIndices.length;
         const nFree = freeIndices.length;
+        const bowing = excitation === 'bow';
         for (let f = 0; f < fingers.length; f++) {
-            if (fingers[f].active) {
+            if (!fingers[f].active) {
+                continue;
+            }
+            if (bowing) {
+                this.contacts[f].bowed = this.findBowed(fingers[f]);
+            }
+            else {
                 this.findCandidates(fingers[f], this.contacts[f], output.length);
             }
         }
@@ -695,7 +804,12 @@ class SpringMesh {
                 const finger = fingers[f];
                 if (finger.active) {
                     finger.step();
-                    this.touch(finger, this.contacts[f]);
+                    if (!bowing) {
+                        this.touch(finger, this.contacts[f]);
+                    }
+                    else if (this.contacts[f].bowed >= 0) {
+                        this.bow(finger, this.contacts[f].bowed);
+                    }
                 }
             }
             // Integrate (velocity, then position, then damping), clear
@@ -741,7 +855,7 @@ const buildRandom = (nMasses = 512) => {
             0.1 + Math.random() * 0.8,
             0.1 + Math.random() * 0.8,
         ]);
-        masses.push(new Mass(i.toString(), position, Math.random() > 0.9));
+        masses.push(new Mass(i.toString(), position, Math.random() > 0.9, 1, 1, 1000));
     }
     const springs = [];
     for (let i = 0; i < nMasses * 2; i++) {
@@ -762,7 +876,7 @@ const buildPlate = (width = 24, fundamentalHz = 156) => {
     for (let i = 0; i < width; i++) {
         const row = [];
         for (let j = 0; j < width; j++) {
-            row.push(new Mass(`${i}_${j}`, new Float32Array([i / width, j / width]), isBoundary(i) || isBoundary(j)));
+            row.push(new Mass(`${i}_${j}`, new Float32Array([i / width, j / width]), isBoundary(i) || isBoundary(j), 1, 1, 4 * fundamentalHz));
         }
         masses.push(row);
     }
@@ -839,7 +953,7 @@ const buildGong = (nRings = 16, baseKOverM = 0.17) => {
             ]), false, 
             // An arbitrary point on the rim, off the spokes that
             // reach the hub
-            ring === nRings && i === 5 ? 1 : 0, arc * depth * thickness * (1 + IRREGULARITY * noise())));
+            ring === nRings && i === 5 ? 1 : 0, arc * depth * thickness * (1 + IRREGULARITY * noise()), 250));
         }
         // Around the ring
         masses.forEach((m, i) => {
@@ -872,13 +986,14 @@ const PICKUP_POSITION = 0.12;
  *
  * @param stiffness k/m multiplier for every spring in the string
  * @param outputGain contribution of the pickup mass to the output
+ * @param pitch the string's fundamental frequency
  */
-const stringSprings = (nMasses, row, start, length, idPrefix, stiffness = 1, outputGain = 1) => {
+const stringSprings = (nMasses, row, start, length, idPrefix, pitch, stiffness = 1, outputGain = 1) => {
     // The free mass nearest the pickup position
     const pickup = Math.min(nMasses - 2, Math.max(1, Math.round(PICKUP_POSITION * (nMasses - 1))));
     const masses = [];
     for (let i = 0; i < nMasses; i++) {
-        masses.push(new Mass(`${idPrefix}${i.toString()}`, new Float32Array([row, start + (i / nMasses) * length]), i === 0 || i === nMasses - 1, i === pickup ? outputGain : 0));
+        masses.push(new Mass(`${idPrefix}${i.toString()}`, new Float32Array([row, start + (i / nMasses) * length]), i === 0 || i === nMasses - 1, i === pickup ? outputGain : 0, 1, pitch));
     }
     const springs = [];
     for (let i = 0; i < nMasses - 1; i++) {
@@ -892,7 +1007,7 @@ const stringSprings = (nMasses, row, start, length, idPrefix, stiffness = 1, out
  * @param fundamentalHz frequency of the lowest mode
  */
 const buildString = (nMasses = 128, fundamentalHz = 39) => {
-    return new SpringMesh(stringSprings(nMasses, 0.5, 0, 1, ''), kOverMForFrequency(fundamentalHz, chainEigenvalue(nMasses - 2)), 62);
+    return new SpringMesh(stringSprings(nMasses, 0.5, 0, 1, '', fundamentalHz), kOverMForFrequency(fundamentalHz, chainEigenvalue(nMasses - 2)), 62);
 };
 /** Scales, as semitones above the tonic */
 const SCALES = {
@@ -942,7 +1057,7 @@ const buildHarp = (nStrings = 36, lowestNote = 36, scale = SCALES.major) => {
         // string, not by pitch, since a scale's steps are uneven (whole and
         // half steps).
         const position = nStrings > 1 ? i / (nStrings - 1) : 0;
-        springs.push(...stringSprings(nFree + 2, top + height * (1 - position), 0.05, 0.9 - 0.7 * position, `string${i}_`, stiffness));
+        springs.push(...stringSprings(nFree + 2, top + height * (1 - position), 0.05, 0.9 - 0.7 * position, `string${i}_`, hz, stiffness));
     });
     // Each string's stiffness already holds its own k/m.  A pluck's pickup
     // output is about the same on every string, so no per-string gain.
@@ -956,6 +1071,7 @@ class Physical extends AudioWorkletProcessor {
         /** By id: 0 is the mouse or a touch, 1 to 5 are tracked fingertips */
         this.fingers = Array.from({ length: MAX_FINGERS }, () => new Finger());
         this.samplesComputed = 0;
+        this.excitation = 'pluck';
         /**
          * Current slider values, kept here so they carry over when the model
          * type changes
@@ -971,6 +1087,9 @@ class Physical extends AudioWorkletProcessor {
             if (event.data.type === 'finger') {
                 const finger = this.fingers[(_a = event.data.id) !== null && _a !== void 0 ? _a : 0];
                 finger === null || finger === void 0 ? void 0 : finger.update(event.data);
+            }
+            else if (event.data.type === 'excitation') {
+                this.excitation = event.data.value;
             }
             else if (event.data.type === 'force-injection') {
                 this.eventQueue.push(event.data);
@@ -1020,7 +1139,7 @@ class Physical extends AudioWorkletProcessor {
         if (f !== undefined) {
             this.mesh.strike(f.location, f.force);
         }
-        this.mesh.render(left, this.fingers);
+        this.mesh.render(left, this.fingers, this.excitation);
         this.samplesComputed += left.length;
         if (this.samplesComputed % 1024 === 0) {
             this.port.postMessage(this.mesh.toMeshInfo());

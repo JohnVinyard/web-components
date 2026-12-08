@@ -213,6 +213,7 @@ export class PhysicalStringSimulation extends HTMLElement {
         /** Incremented on each choice, so a slow load can't replace a newer one */
         this.reverbGeneration = 0;
         this.arSession = null;
+        this.excitation = 'pluck';
         /** The pointer acting as the finger, while one is pressed */
         this.activePointerId = null;
         /** Ends AR mode (set up by render()) */
@@ -678,6 +679,13 @@ export class PhysicalStringSimulation extends HTMLElement {
                         </select>
                     </div>
                     <div class="control">
+                        <label for="excitation">Play with</label>
+                        <select name="excitation" id="excitation">
+                            <option value="pluck">Pluck</option>
+                            <option value="bow">Bow</option>
+                        </select>
+                    </div>
+                    <div class="control">
                         <label for="tension-slider">Tension</label>
                         <input
                             type="range"
@@ -873,6 +881,8 @@ export class PhysicalStringSimulation extends HTMLElement {
             const physicalStringSim = new AudioWorkletNode(context, 'physical-string-sim');
             listenForMesh(physicalStringSim);
             this.node = physicalStringSim;
+            // It may have been changed while the worklet loaded
+            sendExcitation();
             const convolver = context.createConvolver();
             convolver.normalize = true;
             const dryGain = context.createGain();
@@ -1012,6 +1022,20 @@ export class PhysicalStringSimulation extends HTMLElement {
         reverbMixSlider.addEventListener('input', () => {
             this.reverbMix = parseFloat(reverbMixSlider.value);
             applyReverbMix();
+        });
+        const excitationSelect = shadow.getElementById('excitation');
+        excitationSelect.value = this.excitation;
+        const sendExcitation = () => {
+            var _a;
+            const message = {
+                type: 'excitation',
+                value: this.excitation,
+            };
+            (_a = this.node) === null || _a === void 0 ? void 0 : _a.port.postMessage(message);
+        };
+        excitationSelect.addEventListener('change', () => {
+            this.excitation = excitationSelect.value;
+            sendExcitation();
         });
         const sendModel = (model) => {
             var _a;
