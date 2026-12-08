@@ -12,7 +12,7 @@ interface AdjustParameterEvent {
     type: 'adjust-parameter';
 }
 
-type ModelType = 'string' | 'plate' | 'random' | 'harp';
+type ModelType = 'string' | 'plate' | 'random' | 'harp' | 'gong';
 
 interface ChangeModelTypeEvent {
     value: ModelType;
@@ -62,7 +62,19 @@ const pointsEqual = (p1: Float32Array, p2: Float32Array): boolean => {
  * `string.html?model=harp`), so it survives reloads and can be linked to.
  * The default model is left out of the URL.
  */
-const MODEL_TYPES: readonly ModelType[] = ['string', 'plate', 'random', 'harp'];
+const MODEL_TYPES: readonly ModelType[] = [
+    'string',
+    'plate',
+    'random',
+    'harp',
+    'gong',
+];
+
+/**
+ * Models drawn in a centered square, so they stay round, rather than
+ * stretched to fill the drawing
+ */
+const isRound = (model: ModelType): boolean => model === 'gong';
 const DEFAULT_MODEL: ModelType = 'string';
 const MODEL_QUERY_PARAM = 'model';
 
@@ -71,6 +83,7 @@ const MODEL_LABELS: Record<ModelType, string> = {
     plate: 'Plate',
     random: 'Random',
     harp: 'Harp',
+    gong: 'Gong',
 };
 
 /**
@@ -361,6 +374,17 @@ export class PhysicalStringSimulation extends HTMLElement {
                 --field: var(--indigo);
                 --mark: var(--blush);
                 --hit: var(--saffron);
+            }
+
+            #stage[data-model='gong'] {
+                --field: var(--saffron);
+                --mark: var(--plum);
+                --hit: var(--verm);
+            }
+            /* Plum is too dark to see over the camera image */
+            :host(.ar) #stage[data-model='gong'] {
+                --mark: var(--saffron);
+                --hit: var(--blush);
             }
 
             .print {
@@ -843,12 +867,35 @@ export class PhysicalStringSimulation extends HTMLElement {
 
         // Track the drawing's aspect ratio, so masses can be drawn as circles
         this.resizeObserver?.disconnect();
-        this.resizeObserver = new ResizeObserver(() => {
+        /**
+         * The box that positions from 0 to 1 span, in window coordinates: the
+         * whole drawing, or the largest centered square for round models (as
+         * `preserveAspectRatio="xMidYMid meet"` draws them)
+         */
+        const meshRect = () => {
             const rect = clickArea.getBoundingClientRect();
+            if (!isRound(modelTypeSelect.value as ModelType)) {
+                return rect;
+            }
+            const size = Math.min(rect.width, rect.height);
+            return new DOMRect(
+                rect.left + (rect.width - size) / 2,
+                rect.top + (rect.height - size) / 2,
+                size,
+                size
+            );
+        };
+        const preserveAspectRatio = (): string =>
+            isRound(modelTypeSelect.value as ModelType)
+                ? 'xMidYMid meet'
+                : 'none';
+        const updateAspectRatio = () => {
+            const rect = meshRect();
             if (rect.height > 0) {
                 this.widthToHeightRatio = rect.width / rect.height;
             }
-        });
+        };
+        this.resizeObserver = new ResizeObserver(updateAspectRatio);
         this.resizeObserver.observe(clickArea);
 
         const fullscreenToggle = shadow.getElementById(
@@ -878,6 +925,7 @@ export class PhysicalStringSimulation extends HTMLElement {
         window.addEventListener('keydown', this.onKeyDown);
 
         const stage = shadow.getElementById('stage') as HTMLDivElement;
+        const fingerOverlay = shadow.getElementById('finger-overlay') as Element;
         const modelTitle = shadow.getElementById('model-title') as HTMLElement;
         const seriesNumber = shadow.getElementById(
             'series-number'
@@ -929,7 +977,7 @@ export class PhysicalStringSimulation extends HTMLElement {
                         width="100%"
                         height="100%"
                         style="background-color:transparent; pointer-events: none;"
-                        preserveAspectRatio="none"
+                        preserveAspectRatio="${preserveAspectRatio()}"
                     >
 
                         ${lines.join('')}
@@ -1170,6 +1218,11 @@ export class PhysicalStringSimulation extends HTMLElement {
                 '0'
             )}`;
             stage.dataset.model = model;
+            updateAspectRatio();
+            fingerOverlay.setAttribute(
+                'preserveAspectRatio',
+                preserveAspectRatio()
+            );
         };
 
         modelTypeSelect.addEventListener('change', (event: Event) => {
@@ -1220,7 +1273,8 @@ export class PhysicalStringSimulation extends HTMLElement {
             let f: Float32Array =
                 currentModel === 'plate' ||
                 currentModel === 'random' ||
-                currentModel === 'harp'
+                currentModel === 'harp' ||
+                currentModel === 'gong'
                     ? new Float32Array([
                           Math.random() * 0.5 * magnitude,
                           Math.random() * 0.5 * magnitude,
@@ -1237,7 +1291,8 @@ export class PhysicalStringSimulation extends HTMLElement {
                 location:
                     currentModel === 'plate' ||
                     currentModel === 'random' ||
-                    currentModel === 'harp'
+                    currentModel === 'harp' ||
+                    currentModel === 'gong'
                         ? new Float32Array([xPos, yPos])
                         : new Float32Array([0, yPos]),
                 force: f,
@@ -1257,7 +1312,7 @@ export class PhysicalStringSimulation extends HTMLElement {
 
         /** [vertical, horizontal], as fractions of the drawing's height and width */
         const toPosition = (event: PointerEvent): [number, number] => {
-            const rect = clickArea.getBoundingClientRect();
+            const rect = meshRect();
             return [
                 (event.clientY - rect.top) / rect.height,
                 (event.clientX - rect.left) / rect.width,
@@ -1369,9 +1424,11 @@ export class PhysicalStringSimulation extends HTMLElement {
             const shownHeight = arVideo.videoHeight * scale;
             const left = (rect.width - shownWidth) / 2;
             const top = (rect.height - shownHeight) / 2;
+            const mesh = meshRect();
             return [
-                (top + y * shownHeight) / rect.height,
-                (left + (1 - x) * shownWidth) / rect.width,
+                (rect.top + top + y * shownHeight - mesh.top) / mesh.height,
+                (rect.left + left + (1 - x) * shownWidth - mesh.left) /
+                    mesh.width,
             ];
         };
 

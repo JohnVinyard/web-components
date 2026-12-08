@@ -16,10 +16,13 @@
  *
  * Stiffness, pitch and stability
  * ------------------------------
- * Mass, tension and damping are shared by every mass/spring in a mesh, and
- * the dynamics depend only on the ratio k/m (tension / mass).  With one
+ * The tension, mass and damping sliders apply to a whole mesh, and the
+ * dynamics depend only on the ratio k/m (tension / mass).  Within a mesh, each
+ * spring can have its own stiffness and each mass its own weight, as
+ * multipliers on those (`Spring.stiffness`, `Mass.weight`).  With one
  * simulation step per sample, each mode of the mesh has an eigenvalue λ of
- * the spring network (its graph Laplacian), and oscillates at
+ * the spring network (its graph Laplacian, with each mass's row divided by its
+ * weight), and oscillates at
  *
  *     cos(ω) = 1 - (k/m)·λ/2      (ω in radians per sample)
  *
@@ -139,12 +142,14 @@ class Mass {
     /**
      * @param outputGain how much this mass's displacement contributes to the
      * audio output
+     * @param weight multiplier on the mesh's mass, for this mass alone
      */
-    constructor(id, position, fixed = false, outputGain = 1) {
+    constructor(id, position, fixed = false, outputGain = 1, weight = 1) {
         this.id = id;
         this.position = position;
         this.fixed = fixed;
         this.outputGain = outputGain;
+        this.weight = weight;
     }
 }
 /**
@@ -251,10 +256,14 @@ class SpringMesh {
      * @param outputScale gain applied to the summed output before
      * soft-clipping; each builder sets it so a single pluck by the finger
      * peaks at about 0.5
+     * @param lossScale multiplier on the energy lost per sample (1 - damping);
+     * below 1, the mesh rings for longer at the same resonance setting
+     * @param highPassHz cutoff of the output's (6dB per octave) high-pass
      */
-    constructor(springs, baseKOverM, outputScale = 1) {
+    constructor(springs, baseKOverM, outputScale = 1, lossScale = 1, highPassHz = DC_BLOCKER_HZ) {
         this.baseKOverM = baseKOverM;
         this.outputScale = outputScale;
+        this.lossScale = lossScale;
         // Slider values
         this.tension = REFERENCE_TENSION;
         this.mass = REFERENCE_MASS;
@@ -267,7 +276,7 @@ class SpringMesh {
         // High-pass (DC blocker) filter state and coefficient
         this.dcPreviousInput = 0;
         this.dcPreviousOutput = 0;
-        this.dcCoefficient = Math.exp((-2 * Math.PI * DC_BLOCKER_HZ) / sampleRate);
+        this.dcCoefficient = Math.exp((-2 * Math.PI * highPassHz) / sampleRate);
         const indexOf = new Map();
         this.masses = [];
         for (const { m1, m2 } of springs) {
@@ -288,11 +297,13 @@ class SpringMesh {
         this.ax = new Float64Array(n);
         this.ay = new Float64Array(n);
         this.outputGain = new Float64Array(n);
+        this.inverseWeight = new Float64Array(n);
         const free = [];
         this.masses.forEach((m, i) => {
             this.restX[i] = m.position[0];
             this.restY[i] = m.position[1];
             this.outputGain[i] = m.outputGain;
+            this.inverseWeight[i] = 1 / m.weight;
             if (!m.fixed) {
                 free.push(i);
             }
@@ -346,7 +357,10 @@ class SpringMesh {
         this.segmentContactScale = Float64Array.from(segmentA.map((i, s) => {
             const j = segmentB[s];
             const busiest = Math.max(this.masses[i].fixed ? 1 : segmentsAtMass[i], this.masses[j].fixed ? 1 : segmentsAtMass[j]);
-            return 1 / busiest;
+            // Scaled by the lighter mass's weight, so light masses aren't
+            // accelerated beyond the contact stiffness budget
+            const lightest = Math.min(this.masses[i].fixed ? Infinity : this.masses[i].weight, this.masses[j].fixed ? Infinity : this.masses[j].weight);
+            return lightest / busiest;
         }));
         this.segmentPushedAt = new Float64Array(segmentA.length).fill(-1);
         for (let f = 0; f < MAX_FINGERS; f++) {
@@ -355,7 +369,8 @@ class SpringMesh {
         // Bound the largest eigenvalue of the (stiffness-weighted) spring
         // network (Gershgorin): for each free mass, (total stiffness of
         // springs attached to it) + (total stiffness of springs to other free
-        // masses).  A spring from a mass to itself exerts no force.
+        // masses), divided by its weight.  A spring from a mass to itself
+        // exerts no force.
         const diagonal = new Float64Array(n);
         const offDiagonal = new Float64Array(n);
         for (let s = 0; s < springA.length; s++) {
@@ -374,7 +389,7 @@ class SpringMesh {
         });
         let maxEigenvalue = 0;
         for (const i of free) {
-            maxEigenvalue = Math.max(maxEigenvalue, diagonal[i] + offDiagonal[i]);
+            maxEigenvalue = Math.max(maxEigenvalue, (diagonal[i] + offDiagonal[i]) * this.inverseWeight[i]);
         }
         // Leave room in the budget for the finger's contact stiffness
         this.maxKOverM =
@@ -643,8 +658,8 @@ class SpringMesh {
      * high-passed and soft-clipped, into it
      */
     render(output, fingers) {
-        const { restX, restY, ux, uy, vx, vy, ax, ay, springA, springB, springK, groundIndices, groundK, freeIndices, outputGain, outputScale, dcCoefficient, } = this;
-        const damping = this.damping;
+        const { restX, restY, ux, uy, vx, vy, ax, ay, springA, springB, springK, groundIndices, groundK, freeIndices, inverseWeight, outputGain, outputScale, dcCoefficient, } = this;
+        const damping = 1 - (1 - this.damping) * this.lossScale;
         const nSprings = springA.length;
         const nGround = groundIndices.length;
         const nFree = freeIndices.length;
@@ -688,8 +703,8 @@ class SpringMesh {
             let sample = 0;
             for (let q = 0; q < nFree; q++) {
                 const i = freeIndices[q];
-                const nvx = vx[i] + ax[i];
-                const nvy = vy[i] + ay[i];
+                const nvx = vx[i] + ax[i] * inverseWeight[i];
+                const nvy = vy[i] + ay[i] * inverseWeight[i];
                 ux[i] += nvx;
                 uy[i] += nvy;
                 vx[i] = nvx * damping;
@@ -767,6 +782,78 @@ const buildPlate = (width = 24, fundamentalHz = 156) => {
     // The lowest mode of the grid is the lowest chain mode along each axis
     const lowestEigenvalue = 2 * chainEigenvalue(width - 2);
     return new SpringMesh(springs, kOverMForFrequency(fundamentalHz, lowestEigenvalue), 0.18);
+};
+/**
+ * A round gong: concentric rings of masses joined by spokes, held at its hub
+ * and free at its rim.
+ *
+ * The number of spokes doubles moving outward, which keeps masses roughly
+ * evenly spaced.  (Running every spoke to the hub would crowd it with closely
+ * spaced masses, whose high frequencies would use up the stability budget.)
+ *
+ * Unlike the plate, it isn't homogeneous:
+ *
+ *   - masses and springs are weighted by the area they stand for, so the mesh
+ *     vibrates like a continuous disc
+ *   - it's thicker (heavier) toward the hub
+ *   - each mass's weight is a little irregular, like hammered metal.  A
+ *     perfectly round disc has pairs of modes at identical pitches;
+ *     irregularity separates them slightly, so they beat and shimmer.
+ *
+ * The output is picked up at one point on the rim.  Summing every mass would
+ * cancel all the modes that vary around the disc.  It's high-passed well above
+ * the lowest mode, since a real disc radiates its lowest frequencies poorly;
+ * otherwise that mode drowns out the rest.
+ *
+ * @param baseKOverM sets the pitch; the default puts the lowest mode near 60Hz
+ */
+const buildGong = (nRings = 16, baseKOverM = 0.17) => {
+    const RIM_RADIUS = 0.46;
+    const HUB_THICKNESS = 0.8;
+    const IRREGULARITY = 0.2;
+    const HIGH_PASS_HZ = 800;
+    /** Repeatable noise in [-1, 1), so the gong sounds the same every time */
+    let seed = 1;
+    const noise = () => {
+        seed = (seed * 16807) % 2147483647;
+        return (2 * seed) / 2147483647 - 1;
+    };
+    // Distances are in units of the spacing between rings
+    const spokesAt = (ring) => ring < 2 ? 8 : ring < 4 ? 16 : ring < 8 ? 32 : 64;
+    const hub = new Mass('hub', new Float32Array([0.5, 0.5]), true);
+    const springs = [];
+    let inner = [hub];
+    for (let ring = 1; ring <= nRings; ring++) {
+        const nSpokes = spokesAt(ring);
+        const arc = (2 * Math.PI * ring) / nSpokes;
+        // The rim's masses stand for only half a ring
+        const depth = ring === nRings ? 0.5 : 1;
+        const thickness = 1 + HUB_THICKNESS * (1 - ring / nRings);
+        const radius = (RIM_RADIUS * ring) / nRings;
+        const masses = [];
+        for (let i = 0; i < nSpokes; i++) {
+            const angle = (2 * Math.PI * i) / nSpokes;
+            masses.push(new Mass(`${ring}_${i}`, new Float32Array([
+                0.5 + radius * Math.sin(angle),
+                0.5 + radius * Math.cos(angle),
+            ]), false, 
+            // An arbitrary point on the rim, off the spokes that
+            // reach the hub
+            ring === nRings && i === 5 ? 1 : 0, arc * depth * thickness * (1 + IRREGULARITY * noise())));
+        }
+        // Around the ring
+        masses.forEach((m, i) => {
+            springs.push(new Spring(m, masses[(i + 1) % nSpokes], depth / arc));
+        });
+        // Spokes, from each mass of the ring inside this one (or the hub)
+        const nInward = ring === 1 ? nSpokes : inner.length;
+        const width = (2 * Math.PI * (ring - 0.5)) / nInward;
+        for (let i = 0; i < nInward; i++) {
+            springs.push(new Spring(inner[i % inner.length], masses[(i * nSpokes) / nInward], width));
+        }
+        inner = masses;
+    }
+    return new SpringMesh(springs, baseKOverM, 145, 0.2, HIGH_PASS_HZ);
 };
 /**
  * Where along a string its output is picked up, as a fraction of its length
@@ -910,6 +997,9 @@ class Physical extends AudioWorkletProcessor {
                 }
                 else if (value === 'harp') {
                     this.setMesh(buildHarp());
+                }
+                else if (value === 'gong') {
+                    this.setMesh(buildGong());
                 }
                 else {
                     throw new Error('Unsupported model type');

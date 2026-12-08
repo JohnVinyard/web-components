@@ -16,7 +16,18 @@ const pointsEqual = (p1, p2) => {
  * `string.html?model=harp`), so it survives reloads and can be linked to.
  * The default model is left out of the URL.
  */
-const MODEL_TYPES = ['string', 'plate', 'random', 'harp'];
+const MODEL_TYPES = [
+    'string',
+    'plate',
+    'random',
+    'harp',
+    'gong',
+];
+/**
+ * Models drawn in a centered square, so they stay round, rather than
+ * stretched to fill the drawing
+ */
+const isRound = (model) => model === 'gong';
 const DEFAULT_MODEL = 'string';
 const MODEL_QUERY_PARAM = 'model';
 const MODEL_LABELS = {
@@ -24,6 +35,7 @@ const MODEL_LABELS = {
     plate: 'Plate',
     random: 'Random',
     harp: 'Harp',
+    gong: 'Gong',
 };
 /**
  * The style's typeface (Archivo, normal and expanded widths).  Fonts only
@@ -262,6 +274,17 @@ export class PhysicalStringSimulation extends HTMLElement {
                 --field: var(--indigo);
                 --mark: var(--blush);
                 --hit: var(--saffron);
+            }
+
+            #stage[data-model='gong'] {
+                --field: var(--saffron);
+                --mark: var(--plum);
+                --hit: var(--verm);
+            }
+            /* Plum is too dark to see over the camera image */
+            :host(.ar) #stage[data-model='gong'] {
+                --mark: var(--saffron);
+                --hit: var(--blush);
             }
 
             .print {
@@ -731,12 +754,29 @@ export class PhysicalStringSimulation extends HTMLElement {
         const clickArea = shadow.getElementById('click-area');
         // Track the drawing's aspect ratio, so masses can be drawn as circles
         (_a = this.resizeObserver) === null || _a === void 0 ? void 0 : _a.disconnect();
-        this.resizeObserver = new ResizeObserver(() => {
+        /**
+         * The box that positions from 0 to 1 span, in window coordinates: the
+         * whole drawing, or the largest centered square for round models (as
+         * `preserveAspectRatio="xMidYMid meet"` draws them)
+         */
+        const meshRect = () => {
             const rect = clickArea.getBoundingClientRect();
+            if (!isRound(modelTypeSelect.value)) {
+                return rect;
+            }
+            const size = Math.min(rect.width, rect.height);
+            return new DOMRect(rect.left + (rect.width - size) / 2, rect.top + (rect.height - size) / 2, size, size);
+        };
+        const preserveAspectRatio = () => isRound(modelTypeSelect.value)
+            ? 'xMidYMid meet'
+            : 'none';
+        const updateAspectRatio = () => {
+            const rect = meshRect();
             if (rect.height > 0) {
                 this.widthToHeightRatio = rect.width / rect.height;
             }
-        });
+        };
+        this.resizeObserver = new ResizeObserver(updateAspectRatio);
         this.resizeObserver.observe(clickArea);
         const fullscreenToggle = shadow.getElementById('fullscreen-toggle');
         const setExpanded = (expanded) => {
@@ -759,6 +799,7 @@ export class PhysicalStringSimulation extends HTMLElement {
         };
         window.addEventListener('keydown', this.onKeyDown);
         const stage = shadow.getElementById('stage');
+        const fingerOverlay = shadow.getElementById('finger-overlay');
         const modelTitle = shadow.getElementById('model-title');
         const seriesNumber = shadow.getElementById('series-number');
         const meshStats = shadow.getElementById('mesh-stats');
@@ -800,7 +841,7 @@ export class PhysicalStringSimulation extends HTMLElement {
                         width="100%"
                         height="100%"
                         style="background-color:transparent; pointer-events: none;"
-                        preserveAspectRatio="none"
+                        preserveAspectRatio="${preserveAspectRatio()}"
                     >
 
                         ${lines.join('')}
@@ -990,6 +1031,8 @@ export class PhysicalStringSimulation extends HTMLElement {
             modelTitle.textContent = MODEL_LABELS[model];
             seriesNumber.textContent = `${String(MODEL_TYPES.indexOf(model) + 1).padStart(2, '0')} / ${String(MODEL_TYPES.length).padStart(2, '0')}`;
             stage.dataset.model = model;
+            updateAspectRatio();
+            fingerOverlay.setAttribute('preserveAspectRatio', preserveAspectRatio());
         };
         modelTypeSelect.addEventListener('change', (event) => {
             const target = event.target;
@@ -1025,7 +1068,8 @@ export class PhysicalStringSimulation extends HTMLElement {
                 .value;
             let f = currentModel === 'plate' ||
                 currentModel === 'random' ||
-                currentModel === 'harp'
+                currentModel === 'harp' ||
+                currentModel === 'gong'
                 ? new Float32Array([
                     Math.random() * 0.5 * magnitude,
                     Math.random() * 0.5 * magnitude,
@@ -1040,7 +1084,8 @@ export class PhysicalStringSimulation extends HTMLElement {
             const force = {
                 location: currentModel === 'plate' ||
                     currentModel === 'random' ||
-                    currentModel === 'harp'
+                    currentModel === 'harp' ||
+                    currentModel === 'gong'
                     ? new Float32Array([xPos, yPos])
                     : new Float32Array([0, yPos]),
                 force: f,
@@ -1055,7 +1100,7 @@ export class PhysicalStringSimulation extends HTMLElement {
         const fingerCircles = Array.from({ length: N_FINGERS }, (_, id) => shadow.getElementById(`finger-${id}`));
         /** [vertical, horizontal], as fractions of the drawing's height and width */
         const toPosition = (event) => {
-            const rect = clickArea.getBoundingClientRect();
+            const rect = meshRect();
             return [
                 (event.clientY - rect.top) / rect.height,
                 (event.clientX - rect.left) / rect.width,
@@ -1140,9 +1185,11 @@ export class PhysicalStringSimulation extends HTMLElement {
             const shownHeight = arVideo.videoHeight * scale;
             const left = (rect.width - shownWidth) / 2;
             const top = (rect.height - shownHeight) / 2;
+            const mesh = meshRect();
             return [
-                (top + y * shownHeight) / rect.height,
-                (left + (1 - x) * shownWidth) / rect.width,
+                (rect.top + top + y * shownHeight - mesh.top) / mesh.height,
+                (rect.left + left + (1 - x) * shownWidth - mesh.left) /
+                    mesh.width,
             ];
         };
         const releaseFingertips = () => {
