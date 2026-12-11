@@ -647,23 +647,13 @@ export class PhysicalStringSimulation extends HTMLElement {
             <div class="ft">
                 <span id="mesh-stats"></span>
                 <svg viewBox="0 0 30 30" aria-hidden="true">
-                    <circle
-                        cx="15"
-                        cy="15"
-                        r="7"
+                    <!-- One period of a sine wave -->
+                    <path
+                        d="M2 15 C6.3 1.2 10.7 1.2 15 15 S23.7 28.8 28 15"
                         fill="none"
                         stroke="currentColor"
                         stroke-width="1.5"
-                    />
-                    <ellipse
-                        cx="15"
-                        cy="15"
-                        rx="13"
-                        ry="5"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.5"
-                        transform="rotate(-25 15 15)"
+                        stroke-linecap="round"
                     />
                 </svg>
             </div>
