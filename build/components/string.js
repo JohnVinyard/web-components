@@ -20,6 +20,7 @@ const MODEL_TYPES = [
     'plate',
     'random',
     'harp',
+    'autoharp',
     'gong',
 ];
 /**
@@ -34,8 +35,28 @@ const MODEL_LABELS = {
     plate: 'Plate',
     random: 'Random',
     harp: 'Harp',
+    autoharp: 'Autoharp',
     gong: 'Gong',
 };
+/**
+ * The autoharp's chord bars, in the order the worklet's `AUTOHARP_CHORDS`
+ * defines them (left to right in the drawing).  Holding number key n presses
+ * the nth.
+ */
+const AUTOHARP_CHORDS = [
+    'C',
+    'F',
+    'G',
+    'G7',
+    'Am',
+    'Dm',
+    'Em',
+    'D7',
+];
+/** Width of a drawn chord bar, in the drawing's horizontal units */
+const CHORD_BAR_WIDTH = 0.01;
+/** Height of a drawn felt, as a fraction of the drawing's height */
+const FELT_HEIGHT = 0.014;
 /**
  * The style's typeface (Archivo, normal and expanded widths).  Fonts only
  * load from the document, not a shadow root, so this is added to the page's
@@ -143,6 +164,33 @@ const SPRING_STROKE_PX = 1;
  * stretching without moving the shape.
  */
 const compensateForAspectRatio = (x, y, widthToHeightRatio) => `translate(${x} ${y}) scale(${1 / widthToHeightRatio} 1) translate(${-x} ${-y})`;
+/** The chord bar a number key (1 to 8, on either row) presses, if any */
+const chordForKey = (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) {
+        return null;
+    }
+    const match = /^(?:Digit|Numpad)([1-9])$/.exec(event.code);
+    if (!match) {
+        return null;
+    }
+    const bar = parseInt(match[1], 10) - 1;
+    return bar < AUTOHARP_CHORDS.length ? bar : null;
+};
+/** Whether a key press is typing into a field, rather than playing */
+const isTyping = (event) => {
+    const target = event.composedPath()[0];
+    if (target instanceof HTMLElement && target.isContentEditable) {
+        return true;
+    }
+    if (target instanceof HTMLSelectElement) {
+        return true;
+    }
+    if (target instanceof HTMLTextAreaElement) {
+        return true;
+    }
+    return (target instanceof HTMLInputElement &&
+        !['range', 'checkbox', 'radio', 'button'].includes(target.type));
+};
 export class PhysicalStringSimulation extends HTMLElement {
     constructor() {
         super();
@@ -166,6 +214,17 @@ export class PhysicalStringSimulation extends HTMLElement {
         /** Incremented on each choice, so a slow load can't replace a newer one */
         this.reverbGeneration = 0;
         this.excitation = 'pluck';
+        /**
+         * Autoharp chord bars.  A mouse click latches a bar down (until clicked
+         * again); a held number key, or a held touch, presses one only while
+         * held.  The most recent hold wins, then the latched bar.
+         */
+        this.latchedChord = null;
+        /** Bars held down, by key or pointer, in the order they were pressed */
+        this.heldChords = new Map();
+        this.feltStrength = 1;
+        this.onKeyUp = null;
+        this.onBlur = null;
         /** The pointer acting as the finger, while one is pressed */
         this.activePointerId = null;
     }
@@ -223,6 +282,12 @@ export class PhysicalStringSimulation extends HTMLElement {
                 --field: var(--indigo);
                 --mark: var(--blush);
                 --hit: var(--saffron);
+            }
+
+            #stage[data-model='autoharp'] {
+                --field: var(--blush);
+                --mark: var(--indigo);
+                --hit: var(--verm);
             }
 
             #stage[data-model='gong'] {
@@ -313,6 +378,68 @@ export class PhysicalStringSimulation extends HTMLElement {
                 fill: var(--hit);
             }
 
+            #click-area rect.bar {
+                fill: var(--k);
+                opacity: 0.16;
+            }
+
+            #click-area rect.bar.pressed {
+                opacity: 0.5;
+            }
+
+            #click-area rect.felt {
+                fill: var(--hit);
+            }
+
+            /* The drawing, with the finger drawn over it */
+            #field {
+                position: relative;
+            }
+
+            /* The autoharp's chord buttons, under the drawing */
+            #chords {
+                display: none;
+                flex-wrap: wrap;
+                gap: 8px;
+                padding-top: 12px;
+                background: var(--paper);
+            }
+
+            #stage[data-model='autoharp'] #chords {
+                display: flex;
+            }
+
+            #chords .btn {
+                /* Chord names are case-sensitive (Am, not AM) */
+                text-transform: none;
+                min-width: 56px;
+                padding: 0 12px;
+                display: inline-flex;
+                align-items: baseline;
+                justify-content: center;
+                gap: 6px;
+                /* Held with one finger while another strums */
+                touch-action: none;
+                user-select: none;
+                -webkit-user-select: none;
+                -webkit-touch-callout: none;
+            }
+
+            #chords .btn .key {
+                font-size: 11px;
+                font-weight: 600;
+                opacity: 0.55;
+            }
+
+            #chords .btn[aria-pressed='true'] {
+                background: var(--k);
+                color: var(--paper);
+            }
+
+            [hidden] {
+                display: none !important;
+            }
+
             #finger-overlay {
                 z-index: 1;
                 position: absolute;
@@ -369,10 +496,22 @@ export class PhysicalStringSimulation extends HTMLElement {
                 position: fixed;
                 inset: 0;
                 z-index: 1000;
+                display: flex;
+                flex-direction: column;
+                background: var(--paper);
+            }
+
+            :host(.expanded) #field {
+                flex: 1;
+                min-height: 0;
             }
 
             :host(.expanded) #click-area {
                 height: 100%;
+            }
+
+            :host(.expanded) #chords {
+                padding: 12px;
             }
 
             :host(.expanded) #controls {
@@ -457,20 +596,31 @@ export class PhysicalStringSimulation extends HTMLElement {
             </div>
             <h2 id="model-title"></h2>
             <div id="stage">
-                <div id="click-area"></div>
-                <svg
-                    id="finger-overlay"
-                    viewBox="0 0 1 1"
-                    preserveAspectRatio="none"
-                >
-                    <circle
-                        id="finger"
-                        r="${FINGER_RADIUS}"
-                        stroke-width="1"
-                        vector-effect="non-scaling-stroke"
-                        visibility="hidden"
-                    ></circle>
-                </svg>
+                <div id="field">
+                    <div id="click-area"></div>
+                    <svg
+                        id="finger-overlay"
+                        viewBox="0 0 1 1"
+                        preserveAspectRatio="none"
+                    >
+                        <circle
+                            id="finger"
+                            r="${FINGER_RADIUS}"
+                            stroke-width="1"
+                            vector-effect="non-scaling-stroke"
+                            visibility="hidden"
+                        ></circle>
+                    </svg>
+                </div>
+                <div id="chords" role="group" aria-label="Chord bars">
+                    ${AUTOHARP_CHORDS.map((chord, bar) => `<button
+                            class="btn"
+                            type="button"
+                            data-bar="${bar}"
+                            aria-pressed="false"
+                            aria-keyshortcuts="${bar + 1}"
+                        >${chord}<span class="key" aria-hidden="true">${bar + 1}</span></button>`).join('')}
+                </div>
                 <div id="stage-buttons">
                     <button id="fullscreen-toggle" class="btn" type="button">
                         Full screen
@@ -544,6 +694,18 @@ export class PhysicalStringSimulation extends HTMLElement {
                             step="0.0001"
                         />
                     </div>
+                    <div class="control" id="felt-control" hidden>
+                        <label for="felt-slider">Felt hardness</label>
+                        <input
+                            type="range"
+                            name="felt-slider"
+                            id="felt-slider"
+                            value="${this.feltStrength}"
+                            min="0.1"
+                            max="5"
+                            step="0.05"
+                        />
+                    </div>
                 </div>
             </section>
             <section class="group" aria-labelledby="room-heading">
@@ -615,16 +777,91 @@ export class PhysicalStringSimulation extends HTMLElement {
             window.removeEventListener('keydown', this.onKeyDown);
         }
         this.onKeyDown = (event) => {
+            var _a;
             if (event.key === 'Escape') {
                 setExpanded(false);
+                return;
             }
+            const bar = chordForKey(event);
+            if (bar === null ||
+                event.repeat ||
+                modelTypeSelect.value !== 'autoharp' ||
+                isTyping(event)) {
+                return;
+            }
+            event.preventDefault();
+            // A key press counts as the user interaction browsers require
+            (_a = this.audioContext) === null || _a === void 0 ? void 0 : _a.resume();
+            holdChord(`key:${event.code}`, bar);
         };
         window.addEventListener('keydown', this.onKeyDown);
+        if (this.onKeyUp) {
+            window.removeEventListener('keyup', this.onKeyUp);
+        }
+        this.onKeyUp = (event) => {
+            releaseChord(`key:${event.code}`);
+        };
+        window.addEventListener('keyup', this.onKeyUp);
+        // Keys released while the window is in the background never report
+        // it, so let go of them all
+        if (this.onBlur) {
+            window.removeEventListener('blur', this.onBlur);
+        }
+        this.onBlur = () => {
+            for (const holder of Array.from(this.heldChords.keys())) {
+                if (holder.startsWith('key:')) {
+                    this.heldChords.delete(holder);
+                }
+            }
+            sendChord();
+        };
+        window.addEventListener('blur', this.onBlur);
         const stage = shadow.getElementById('stage');
         const fingerOverlay = shadow.getElementById('finger-overlay');
         const modelTitle = shadow.getElementById('model-title');
         const seriesNumber = shadow.getElementById('series-number');
         const meshStats = shadow.getElementById('mesh-stats');
+        /**
+         * An autoharp's chord bars, across all the strings where their felts
+         * are, and the pressed bar's felts, riding on their strings
+         */
+        const drawChordBars = ({ felts, chord }) => {
+            if (!felts || felts.length === 0) {
+                return '';
+            }
+            // Each pad sits on its bar; bars reach across every string
+            let top = Infinity;
+            let bottom = -Infinity;
+            const barX = [];
+            for (const { position, bar } of felts) {
+                top = Math.min(top, position[0]);
+                bottom = Math.max(bottom, position[0]);
+                barX[bar] = position[1];
+            }
+            const overhang = FELT_HEIGHT;
+            const bars = barX.map((barCenter, bar) => {
+                if (barCenter === undefined) {
+                    return '';
+                }
+                const x = barCenter - CHORD_BAR_WIDTH / 2;
+                const pressed = bar === chord ? ' pressed' : '';
+                return `<rect class="bar${pressed}"
+                    x="${x}"
+                    y="${top - overhang}"
+                    width="${CHORD_BAR_WIDTH}"
+                    height="${bottom - top + 2 * overhang}"
+                ></rect>`;
+            });
+            const pressedFelts = felts
+                .filter(({ pressed }) => pressed)
+                .map(({ position }) => `<rect class="felt"
+                        x="${position[1] - CHORD_BAR_WIDTH / 2}"
+                        y="${position[0] - FELT_HEIGHT / 2}"
+                        width="${CHORD_BAR_WIDTH}"
+                        height="${FELT_HEIGHT}"
+                    ></rect>`);
+            return bars.join('') + pressedFelts.join('');
+        };
         /** Draw the mesh whenever the worklet reports it */
         const listenForMesh = (node) => {
             node.port.onmessage = (event) => {
@@ -667,6 +904,7 @@ export class PhysicalStringSimulation extends HTMLElement {
 
                         ${lines.join('')}
                         ${elements.join('')}
+                        ${drawChordBars(event.data)}
                     </svg>
                 `;
                 meshStats.textContent = `${masses.length.toLocaleString('en-US')} masses · ${springs.length.toLocaleString('en-US')} springs · ${((_b = (_a = this.audioContext) === null || _a === void 0 ? void 0 : _a.sampleRate) !== null && _b !== void 0 ? _b : 22050).toLocaleString('en-US')} Hz`;
@@ -694,8 +932,10 @@ export class PhysicalStringSimulation extends HTMLElement {
             const physicalStringSim = new AudioWorkletNode(context, 'physical-string-sim');
             listenForMesh(physicalStringSim);
             this.node = physicalStringSim;
-            // It may have been changed while the worklet loaded
+            // These may have been changed while the worklet loaded
             sendExcitation();
+            sendChord();
+            sendFeltStrength();
             const convolver = context.createConvolver();
             convolver.normalize = true;
             const dryGain = context.createGain();
@@ -850,6 +1090,89 @@ export class PhysicalStringSimulation extends HTMLElement {
             this.excitation = excitationSelect.value;
             sendExcitation();
         });
+        // Autoharp chord bars and felts
+        const chordButtons = Array.from(shadow.querySelectorAll('#chords .btn'));
+        const feltControl = shadow.getElementById('felt-control');
+        const feltSlider = shadow.getElementById('felt-slider');
+        /** The most recently held bar, or else the latched one */
+        const currentChord = () => {
+            let held = null;
+            for (const bar of Array.from(this.heldChords.values())) {
+                held = bar;
+            }
+            return held !== null && held !== void 0 ? held : this.latchedChord;
+        };
+        const sendChord = () => {
+            var _a;
+            const chord = currentChord();
+            chordButtons.forEach((button, bar) => {
+                button.setAttribute('aria-pressed', String(bar === chord));
+            });
+            const message = { type: 'chord', value: chord };
+            (_a = this.node) === null || _a === void 0 ? void 0 : _a.port.postMessage(message);
+        };
+        /** Press `bar` while `holder` (a key or pointer) is held down */
+        const holdChord = (holder, bar) => {
+            // Re-inserted, so it's the most recent
+            this.heldChords.delete(holder);
+            this.heldChords.set(holder, bar);
+            sendChord();
+        };
+        const releaseChord = (holder) => {
+            if (this.heldChords.delete(holder)) {
+                sendChord();
+            }
+        };
+        const toggleLatchedChord = (bar) => {
+            this.latchedChord = this.latchedChord === bar ? null : bar;
+            sendChord();
+        };
+        chordButtons.forEach((button, bar) => {
+            button.addEventListener('pointerdown', (event) => {
+                var _a;
+                // A press counts as the user interaction browsers require
+                (_a = this.audioContext) === null || _a === void 0 ? void 0 : _a.resume();
+                if (event.pointerType === 'mouse') {
+                    if (event.button === 0) {
+                        toggleLatchedChord(bar);
+                    }
+                    return;
+                }
+                // Touch or pen: held only while pressed, so another finger
+                // can strum.  Prevent the long press from selecting or
+                // opening a menu.
+                event.preventDefault();
+                button.setPointerCapture(event.pointerId);
+                holdChord(`pointer:${event.pointerId}`, bar);
+            });
+            const release = (event) => {
+                releaseChord(`pointer:${event.pointerId}`);
+            };
+            button.addEventListener('pointerup', release);
+            button.addEventListener('pointercancel', release);
+            button.addEventListener('lostpointercapture', release);
+            // Enter or Space on a focused button (pointer presses are
+            // handled above, and report a click count of 1 or more)
+            button.addEventListener('click', (event) => {
+                if (event.detail === 0) {
+                    toggleLatchedChord(bar);
+                }
+            });
+        });
+        // Show the chord as it stands (e.g. after rendering again)
+        sendChord();
+        const sendFeltStrength = () => {
+            var _a;
+            const message = {
+                type: 'felt-strength',
+                value: this.feltStrength,
+            };
+            (_a = this.node) === null || _a === void 0 ? void 0 : _a.port.postMessage(message);
+        };
+        feltSlider.addEventListener('input', () => {
+            this.feltStrength = parseFloat(feltSlider.value);
+            sendFeltStrength();
+        });
         const sendModel = (model) => {
             var _a;
             if ((_a = this.node) === null || _a === void 0 ? void 0 : _a.port) {
@@ -868,6 +1191,7 @@ export class PhysicalStringSimulation extends HTMLElement {
             modelTitle.textContent = MODEL_LABELS[model];
             seriesNumber.textContent = `${String(MODEL_TYPES.indexOf(model) + 1).padStart(2, '0')} / ${String(MODEL_TYPES.length).padStart(2, '0')}`;
             stage.dataset.model = model;
+            feltControl.hidden = model !== 'autoharp';
             updateAspectRatio();
             fingerOverlay.setAttribute('preserveAspectRatio', preserveAspectRatio());
         };

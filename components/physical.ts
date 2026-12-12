@@ -228,6 +228,61 @@ const BOW_FRICTION_FALLOFF = 4;
 /** Time constant for smoothing the finger's speed between its updates */
 const BOW_SPEED_SMOOTHING_SECONDS = 0.05;
 
+/**
+ * Felt muting
+ * -----------
+ * An autoharp's chord bars lie across its strings; under each bar is a felt
+ * pad on every string that isn't in the bar's chord (and a notch over those
+ * that are).  Pressing a bar presses its felts onto their strings.
+ *
+ * A felt is simulated as a dashpot on the masses it rests on: while engaged,
+ * it removes a share of their velocity each sample.  Damping at
+ * one point treats a string's partials differently, as real felt does: those
+ * with a node near the felt are barely damped, so a muted string dies with a
+ * brief, thin "chunk" rather than vanishing.
+ *
+ * A soft felt absorbs a wave passing it; a hard one reflects it, pinning the
+ * string, which then rings on either side of the felt as two shorter strings.
+ * Absorption peaks in between, where the felt's damping is comparable to
+ * the string's impedance (`SpringMesh.impedance`, for the string on both sides
+ * of a mass).  Felts here span two or three masses, and measured over a strum,
+ * muted strings die fastest with about `FELT_IMPEDANCE_MATCH` of that
+ * impedance at each mass; a felt's `strength` is relative to that, so 1 is
+ * the most effective, below it the felt is softer, and above it harder.
+ *
+ * The damping is applied implicitly (dividing each new velocity by
+ * 1 + damping before it moves the mass), which is stable for any strength.
+ */
+interface FeltSpec {
+    /** A mass the felt rests on */
+    mass: Mass;
+    /** Index of the chord bar the felt is under */
+    bar: number;
+    /**
+     * This mass's share of the felt's damping, when a felt rests on more
+     * than one mass
+     */
+    share: number;
+    /**
+     * Which felt pad this mass is under: masses under the same pad share a
+     * number, and are drawn as one pad
+     */
+    pad: number;
+    /** Where the pad is, horizontally: where its bar crosses the string */
+    x: number;
+}
+
+/**
+ * Damping, relative to the impedance of the string at each mass under a felt,
+ * at which muted strings die fastest
+ */
+const FELT_IMPEDANCE_MATCH = 0.35;
+
+const DEFAULT_FELT_STRENGTH = 1;
+
+/** Time constant for a felt's pressing onto, or lifting off, its string */
+const FELT_ENGAGE_SECONDS = 0.004;
+
 /** One finger's contact state with each segment of a mesh */
 class FingerContact {
     /** Each segment's contact state: `ARMED`, `SLIPPED` or `COLLIDING` */
@@ -429,6 +484,30 @@ class SpringMesh {
     /** The finger's contact state */
     private readonly contact: FingerContact;
 
+    // Felts (see "Felt muting" above): the mass each rests on, its chord bar,
+    // its damping per unit strength (the mass's impedance per unit weight,
+    // at the current k/m), and how firmly it's pressed (0 to 1) now and
+    // where that's heading
+    private readonly feltMass: Int32Array;
+    private readonly feltBar: Int32Array;
+    private readonly feltShare: Float64Array;
+    private readonly feltImpedance: Float64Array;
+    private readonly feltEngagement: Float64Array;
+    private readonly feltTarget: Float64Array;
+    /** Felt pads, for drawing, and the pad each felt mass is under */
+    private readonly feltInfo: FeltInfo[];
+    private readonly feltPad: Int32Array;
+    /** Total share of each pad's masses, for averaging their positions */
+    private readonly padShares: Float64Array;
+    /** Total felt damping on each mass, and the resulting velocity gain */
+    private readonly feltDamping: Float64Array;
+    private readonly velocityGain: Float64Array;
+    private feltStrength = DEFAULT_FELT_STRENGTH;
+    /** The pressed chord bar, or -1 */
+    private chord = -1;
+    private readonly feltSmoothing =
+        1 - Math.exp(-1 / (FELT_ENGAGE_SECONDS * sampleRate));
+
     // High-pass (DC blocker) filter state and coefficient
     private dcPreviousInput = 0;
     private dcPreviousOutput = 0;
@@ -449,13 +528,16 @@ class SpringMesh {
      * @param lossScale multiplier on the energy lost per sample (1 - damping);
      * below 1, the mesh rings for longer at the same resonance setting
      * @param highPassHz cutoff of the output's (6dB per octave) high-pass
+     * @param felts felt pads under chord bars, which damp the masses they
+     * rest on while their bar is pressed
      */
     constructor(
         springs: Spring[],
         private readonly baseKOverM: number,
         private readonly outputScale: number = 1,
         private readonly lossScale: number = 1,
-        highPassHz: number = DC_BLOCKER_HZ
+        highPassHz: number = DC_BLOCKER_HZ,
+        felts: readonly FeltSpec[] = []
     ) {
         this.dcCoefficient = Math.exp((-2 * Math.PI * highPassHz) / sampleRate);
 
@@ -606,6 +688,74 @@ class SpringMesh {
             m1: this.displayPositions[indexOf.get(m1)],
             m2: this.displayPositions[indexOf.get(m2)],
         }));
+
+        this.feltMass = Int32Array.from(felts, ({ mass }) => indexOf.get(mass));
+        this.feltBar = Int32Array.from(felts, ({ bar }) => bar);
+        this.feltShare = Float64Array.from(felts, ({ share }) => share);
+        this.feltImpedance = new Float64Array(felts.length);
+        this.feltDamping = new Float64Array(n);
+        this.velocityGain = new Float64Array(n).fill(1);
+        this.feltEngagement = new Float64Array(felts.length);
+        this.feltTarget = new Float64Array(felts.length);
+        // One drawn pad per felt, however many masses it rests on
+        const nPads = felts.reduce((n, { pad }) => Math.max(n, pad + 1), 0);
+        this.feltPad = Int32Array.from(felts, ({ pad }) => pad);
+        this.feltInfo = new Array(nPads);
+        felts.forEach(({ bar, pad, x }) => {
+            this.feltInfo[pad] = {
+                position: new Float32Array([0, x]),
+                bar,
+                pressed: false,
+            };
+        });
+        this.padShares = new Float64Array(nPads);
+        felts.forEach(({ pad, share }) => {
+            this.padShares[pad] += share;
+        });
+        this.updateFelts();
+    }
+
+    /**
+     * Press chord bar `bar` (or none, if -1), pressing its felts onto their
+     * strings and lifting any others
+     */
+    public setChord(bar: number) {
+        this.chord = bar;
+        for (let f = 0; f < this.feltBar.length; f++) {
+            this.feltTarget[f] = this.feltBar[f] === bar ? 1 : 0;
+        }
+        for (const pad of this.feltInfo) {
+            pad.pressed = pad.bar === bar;
+        }
+    }
+
+    /** Settle every felt at its target, e.g. when the mesh is first used */
+    public settleFelts() {
+        this.feltEngagement.set(this.feltTarget);
+    }
+
+    /** Set felts' damping: 1 mutes fastest, below is softer and above harder */
+    public setFeltStrength(strength: number) {
+        this.feltStrength = strength;
+        this.updateFelts();
+    }
+
+    /**
+     * Each felt's damping per sample when fully pressed, from the impedance
+     * of the mass under it per unit weight (2 * sqrt(k/m) for a mass between
+     * two equal springs)
+     */
+    private updateFelts() {
+        for (let f = 0; f < this.feltMass.length; f++) {
+            const i = this.feltMass[f];
+            this.feltImpedance[f] =
+                (FELT_IMPEDANCE_MATCH *
+                    this.feltStrength *
+                    this.feltShare[f] *
+                    this.impedance[i] *
+                    Math.sqrt(this.kOverM)) /
+                this.masses[i].weight;
+        }
     }
 
     /**
@@ -621,6 +771,18 @@ class SpringMesh {
             displayPositions[i][1] = restY[i] + uy[i];
         }
 
+        // Each felt pad rides on its string: at the (share-weighted) average
+        // height of the masses under it
+        const { feltInfo, feltMass, feltPad, feltShare, padShares } = this;
+        for (const pad of feltInfo) {
+            pad.position[0] = 0;
+        }
+        for (let f = 0; f < feltMass.length; f++) {
+            const p = feltPad[f];
+            feltInfo[p].position[0] +=
+                (displayPositions[feltMass[f]][0] * feltShare[f]) / padShares[p];
+        }
+
         return {
             masses: this.massInfo,
             springs: this.springInfo,
@@ -628,6 +790,8 @@ class SpringMesh {
                 this.struckIndex >= 0
                     ? displayPositions[this.struckIndex]
                     : null,
+            felts: this.feltInfo,
+            chord: this.chord >= 0 ? this.chord : null,
         };
     }
 
@@ -654,6 +818,10 @@ class SpringMesh {
         }
         for (let s = 0; s < this.groundK.length; s++) {
             this.groundK[s] = this.kOverM * this.groundStiffness[s];
+        }
+        // Not yet set up during construction; the constructor calls it
+        if (this.feltImpedance) {
+            this.updateFelts();
         }
     }
 
@@ -965,7 +1133,15 @@ class SpringMesh {
             outputGain,
             outputScale,
             dcCoefficient,
+            feltMass,
+            feltImpedance,
+            feltEngagement,
+            feltTarget,
+            feltSmoothing,
+            feltDamping,
+            velocityGain,
         } = this;
+        const nFelts = feltMass.length;
         const damping = 1 - (1 - this.damping) * this.lossScale;
         const nSprings = springA.length;
         const nGround = groundIndices.length;
@@ -1015,13 +1191,36 @@ class SpringMesh {
                 }
             }
 
+            // Felts: ease each toward pressed or lifted, and total the
+            // damping on each mass (felts under neighbouring bars can share
+            // one)
+            if (nFelts > 0) {
+                for (let f = 0; f < nFelts; f++) {
+                    feltDamping[feltMass[f]] = 0;
+                }
+                for (let f = 0; f < nFelts; f++) {
+                    const e =
+                        feltEngagement[f] +
+                        (feltTarget[f] - feltEngagement[f]) * feltSmoothing;
+                    feltEngagement[f] = e;
+                    feltDamping[feltMass[f]] += e * feltImpedance[f];
+                }
+                for (let f = 0; f < nFelts; f++) {
+                    const i = feltMass[f];
+                    velocityGain[i] = 1 / (1 + feltDamping[i]);
+                }
+            }
+
             // Integrate (velocity, then position, then damping), clear
-            // accumulated forces and sum the output in a single pass
+            // accumulated forces and sum the output in a single pass.  Felt
+            // damping (`velocityGain`) is implicit, applied to the new
+            // velocity before it moves the mass, which keeps it stable at any
+            // strength.
             let sample = 0;
             for (let q = 0; q < nFree; q++) {
                 const i = freeIndices[q];
-                const nvx = vx[i] + ax[i] * inverseWeight[i];
-                const nvy = vy[i] + ay[i] * inverseWeight[i];
+                const nvx = (vx[i] + ax[i] * inverseWeight[i]) * velocityGain[i];
+                const nvy = (vy[i] + ay[i] * inverseWeight[i]) * velocityGain[i];
                 ux[i] += nvx;
                 uy[i] += nvy;
                 vx[i] = nvx * damping;
@@ -1030,6 +1229,7 @@ class SpringMesh {
                 ay[i] = 0;
                 sample += outputGain[i] * ux[i];
             }
+
 
             // Remove DC (e.g. a string held aside by the finger), then
             // soft-clip
@@ -1243,7 +1443,8 @@ const PICKUP_POSITION = 0.12;
 /**
  * Springs for a single string with both ends fixed, laid out horizontally at
  * height `row`, starting at `start` and `length` long.  Output is taken from
- * the single mass at `PICKUP_POSITION`.
+ * the single mass at `pickupPosition`, as a fraction of its length.  Spring
+ * `i` joins masses `i` and `i + 1`.
  *
  * @param stiffness k/m multiplier for every spring in the string
  * @param outputGain contribution of the pickup mass to the output
@@ -1257,12 +1458,13 @@ const stringSprings = (
     idPrefix: string,
     pitch: number,
     stiffness: number = 1,
-    outputGain: number = 1
+    outputGain: number = 1,
+    pickupPosition: number = PICKUP_POSITION
 ): Spring[] => {
     // The free mass nearest the pickup position
     const pickup = Math.min(
         nMasses - 2,
-        Math.max(1, Math.round(PICKUP_POSITION * (nMasses - 1)))
+        Math.max(1, Math.round(pickupPosition * (nMasses - 1)))
     );
 
     const masses: Mass[] = [];
@@ -1379,6 +1581,126 @@ const buildHarp = (
     return new SpringMesh(springs, 1, 30);
 };
 
+/**
+ * An autoharp's chord bars, in order: each mutes every string whose pitch
+ * class (semitones above C) isn't in its chord.  `string.ts` lists the same
+ * chords, by name, for its buttons.
+ */
+const AUTOHARP_CHORDS: readonly (readonly number[])[] = [
+    [0, 4, 7], // C
+    [5, 9, 0], // F
+    [7, 11, 2], // G
+    [7, 11, 2, 5], // G7
+    [9, 0, 4], // Am
+    [2, 5, 9], // Dm
+    [4, 7, 11], // Em
+    [2, 6, 9, 0], // D7
+];
+
+/**
+ * Where each chord bar crosses the strings, as a horizontal position in the
+ * drawing: bars are straight, so on shorter strings they're a larger
+ * fraction of the way along
+ */
+const AUTOHARP_FIRST_BAR = 0.17;
+const AUTOHARP_BAR_SPACING = 0.014;
+
+/**
+ * Width of a felt pad, in the drawing's horizontal units: a little wider than
+ * a real one (about 1.7cm, on a 50cm string), so it spans at least two masses
+ * on the lower strings
+ */
+const FELT_WIDTH = 0.03;
+
+/**
+ * An autoharp: `nStrings` strings tuned chromatically from `lowestNote` (a
+ * MIDI note number), with a felt under each chord bar (see `AUTOHARP_CHORDS`)
+ * on every string not in its chord.
+ *
+ * The default is three octaves, F2 to F5.  (A 21-chord autoharp spans F2 to
+ * C6, but leaves out a few low notes.)
+ *
+ * Laid out like the harp, but with the strings' left ends aligned, like the
+ * end of an autoharp where its strings are anchored, with the chord bars
+ * crossing them a fixed distance from there (from about 1/7 of the way along
+ * the longest string to 1/2 along the shortest).  Output is picked up near
+ * the right ends, away from the felts.
+ */
+const buildAutoharp = (
+    nStrings: number = 37,
+    lowestNote: number = 41
+): SpringMesh => {
+    const top = 0.05;
+    const height = 0.9;
+    const start = 0.05;
+
+    const springs: Spring[] = [];
+    const felts: FeltSpec[] = [];
+    let pad = 0;
+    for (let i = 0; i < nStrings; i++) {
+        const note = lowestNote + i;
+        const hz = midiToHz(note);
+        const nFree = Math.max(1, Math.floor(HARP_PARTIAL_CEILING_HZ / hz));
+        const nMasses = nFree + 2;
+        const stiffness = kOverMForFrequency(hz, chainEigenvalue(nFree));
+
+        // 0 for the lowest string, 1 for the highest
+        const position = nStrings > 1 ? i / (nStrings - 1) : 0;
+        const length = 0.9 - 0.45 * position;
+
+        const string = stringSprings(
+            nMasses,
+            top + height * (1 - position),
+            start,
+            length,
+            `string${i}_`,
+            hz,
+            stiffness,
+            1,
+            1 - PICKUP_POSITION
+        );
+        springs.push(...string);
+
+        const pitchClass = note % 12;
+        AUTOHARP_CHORDS.forEach((chord, bar) => {
+            if (chord.indexOf(pitchClass) !== -1) {
+                return;
+            }
+            // The free masses under the felt, each damped fully: on the lower
+            // strings, where masses are close together, a felt spans
+            // several, so it also damps partials with a node at its center
+            const x = AUTOHARP_FIRST_BAR + bar * AUTOHARP_BAR_SPACING;
+            const toMass = (at: number) => ((at - start) / length) * nMasses;
+            const clampFree = (m: number) =>
+                Math.min(nMasses - 2, Math.max(1, m));
+            let first = clampFree(Math.ceil(toMass(x - FELT_WIDTH / 2)));
+            let last = clampFree(Math.floor(toMass(x + FELT_WIDTH / 2)));
+            if (last <= first) {
+                // Fewer than two masses under the felt (on the higher
+                // strings): share it between the two either side, by
+                // distance, so it doesn't sit exactly on one mass (and so on
+                // a node of some partial, which it then can't damp)
+                const at = toMass(x);
+                first = clampFree(Math.floor(at));
+                last = clampFree(first + 1);
+                const frac = at - Math.floor(at);
+                felts.push({ mass: string[first].m1, bar, share: 1 - frac, pad, x });
+                if (last !== first) {
+                    felts.push({ mass: string[last].m1, bar, share: frac, pad, x });
+                }
+                pad += 1;
+                return;
+            }
+            for (let m = first; m <= last; m++) {
+                felts.push({ mass: string[m].m1, bar, share: 1, pad, x });
+            }
+            pad += 1;
+        });
+    }
+
+    return new SpringMesh(springs, 1, 30, 1, DC_BLOCKER_HZ, felts);
+};
+
 interface AdjustParameterEvent {
     value: number;
     name: 'tension' | 'mass' | 'damping';
@@ -1386,8 +1708,20 @@ interface AdjustParameterEvent {
 }
 
 interface ChangeModelTypeEvent {
-    value: 'string' | 'plate' | 'random' | 'harp' | 'gong';
+    value: 'string' | 'plate' | 'random' | 'harp' | 'gong' | 'autoharp';
     type: 'model-type';
+}
+
+/** Press an autoharp chord bar (an index into `AUTOHARP_CHORDS`), or none */
+interface ChangeChordEvent {
+    type: 'chord';
+    value: number | null;
+}
+
+/** Felt damping: 1 mutes fastest, below is softer and above harder */
+interface ChangeFeltStrengthEvent {
+    type: 'felt-strength';
+    value: number;
 }
 
 /**
@@ -1412,6 +1746,8 @@ interface ChangeExcitationEvent {
 
 type CommunicationEvent =
     | ChangeExcitationEvent
+    | ChangeChordEvent
+    | ChangeFeltStrengthEvent
     | AdjustParameterEvent
     | ChangeModelTypeEvent
     | FingerEvent;
@@ -1425,10 +1761,21 @@ interface SpringInfo {
     m2: Float32Array;
 }
 
+interface FeltInfo {
+    /** Where the felt pad is: on its bar, at its string's current height */
+    position: Float32Array;
+    /** Index of its chord bar */
+    bar: number;
+    pressed: boolean;
+}
+
 interface MeshInfo {
     masses: MassInfo[];
     springs: SpringInfo[];
     struck: Float32Array | null;
+    felts: FeltInfo[];
+    /** The pressed chord bar, if any */
+    chord: number | null;
 }
 
 class Physical extends AudioWorkletProcessor {
@@ -1436,6 +1783,10 @@ class Physical extends AudioWorkletProcessor {
     private readonly finger = new Finger();
     private samplesComputed = 0;
     private excitation: Excitation = 'pluck';
+
+    /** Autoharp settings, kept here so they carry over to a new mesh */
+    private chord = -1;
+    private feltStrength = DEFAULT_FELT_STRENGTH;
 
     /**
      * Current slider values, kept here so they carry over when the model
@@ -1457,6 +1808,12 @@ class Physical extends AudioWorkletProcessor {
                 this.finger.update(event.data);
             } else if (event.data.type === 'excitation') {
                 this.excitation = event.data.value;
+            } else if (event.data.type === 'chord') {
+                this.chord = event.data.value ?? -1;
+                this.mesh.setChord(this.chord);
+            } else if (event.data.type === 'felt-strength') {
+                this.feltStrength = event.data.value;
+                this.mesh.setFeltStrength(this.feltStrength);
             } else if (event.data.type === 'adjust-parameter') {
                 const { name, value } = event.data;
 
@@ -1480,6 +1837,8 @@ class Physical extends AudioWorkletProcessor {
                     this.setMesh(buildHarp());
                 } else if (value === 'gong') {
                     this.setMesh(buildGong());
+                } else if (value === 'autoharp') {
+                    this.setMesh(buildAutoharp());
                 } else {
                     throw new Error('Unsupported model type');
                 }
@@ -1489,6 +1848,9 @@ class Physical extends AudioWorkletProcessor {
 
     private setMesh(mesh: SpringMesh) {
         mesh.setParameters(this.parameters);
+        mesh.setFeltStrength(this.feltStrength);
+        mesh.setChord(this.chord);
+        mesh.settleFelts();
         this.mesh = mesh;
         // Draw the new mesh right away, even if audio hasn't started yet
         this.port.postMessage(this.mesh.toMeshInfo());
