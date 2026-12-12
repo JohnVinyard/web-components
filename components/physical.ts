@@ -198,12 +198,6 @@ interface SimulationParameters {
 }
 
 /**
- * Most fingers touching the mesh at once: the mouse or a touch, plus five
- * tracked fingertips
- */
-const MAX_FINGERS = 6;
-
-/**
  * How fingers excite the mesh: by pushing and plucking its springs, or by
  * bowing the nearest mass (see `SpringMesh.bow`)
  */
@@ -294,7 +288,6 @@ class Finger {
         position,
         radius,
         aspectRatio,
-        glideSeconds,
     }: FingerEvent) {
         this.radius = radius;
         this.aspectRatio = aspectRatio;
@@ -319,7 +312,7 @@ class Finger {
 
         const steps = Math.max(
             1,
-            Math.round((glideSeconds ?? FINGER_SMOOTHING_SECONDS) * sampleRate)
+            Math.round(FINGER_SMOOTHING_SECONDS * sampleRate)
         );
         this.v0 = (position[0] - this.p0) / steps;
         this.v1 = (position[1] - this.p1) / steps;
@@ -433,17 +426,8 @@ class SpringMesh {
     /** Each segment's share of the contact stiffness */
     private readonly segmentContactScale: Float64Array;
 
-    /** Contact state for each finger, by finger id */
-    private readonly contacts: FingerContact[] = [];
-
-    /**
-     * The sample at which each segment last received a finger's push.  Only
-     * one finger pushes a segment per sample: the stability budget allows
-     * for every segment at a mass being pushed at once, but not for two
-     * fingers pushing the same segment.
-     */
-    private readonly segmentPushedAt: Float64Array;
-    private sampleCount = 0;
+    /** The finger's contact state */
+    private readonly contact: FingerContact;
 
     // High-pass (DC blocker) filter state and coefficient
     private dcPreviousInput = 0;
@@ -571,10 +555,7 @@ class SpringMesh {
                 return lightest / busiest;
             })
         );
-        this.segmentPushedAt = new Float64Array(segmentA.length).fill(-1);
-        for (let f = 0; f < MAX_FINGERS; f++) {
-            this.contacts.push(new FingerContact(segmentA.length));
-        }
+        this.contact = new FingerContact(segmentA.length);
 
         // Bound the largest eigenvalue of the (stiffness-weighted) spring
         // network (Gershgorin): for each free mass, (total stiffness of
@@ -674,43 +655,6 @@ class SpringMesh {
         for (let s = 0; s < this.groundK.length; s++) {
             this.groundK[s] = this.kOverM * this.groundStiffness[s];
         }
-    }
-
-    /**
-     * Index of the free mass nearest to `location`, or -1 if there are no
-     * free masses
-     */
-    private findNearestMass(location: Float32Array): number {
-        const { freeIndices, restX, restY, ux, uy } = this;
-        let smallestDistance = Number.MAX_VALUE;
-        let closest = -1;
-
-        for (let q = 0; q < freeIndices.length; q++) {
-            const i = freeIndices[q];
-            const dx = restX[i] + ux[i] - location[0];
-            const dy = restY[i] + uy[i] - location[1];
-            const dist = dx * dx + dy * dy;
-            if (dist < smallestDistance) {
-                smallestDistance = dist;
-                closest = i;
-            }
-        }
-
-        return closest;
-    }
-
-    /**
-     * Apply an external force to the mass nearest `location`.  It takes
-     * effect during the next simulation step.
-     */
-    public strike(location: Float32Array, force: Float32Array) {
-        const i = this.findNearestMass(location);
-        if (i < 0) {
-            return;
-        }
-        this.struckIndex = i;
-        this.ax[i] += force[0] / this.mass;
-        this.ay[i] += force[1] / this.mass;
     }
 
     /**
@@ -890,8 +834,6 @@ class SpringMesh {
             segmentA,
             segmentB,
             segmentContactScale,
-            segmentPushedAt,
-            sampleCount,
         } = this;
         const contactState = contact.state;
         const candidates = contact.candidates;
@@ -959,12 +901,6 @@ class SpringMesh {
                 continue;
             }
 
-            // Another finger already pushed this segment this sample
-            if (segmentPushedAt[s] === sampleCount) {
-                continue;
-            }
-            segmentPushedAt[s] = sampleCount;
-
             // Push the closest point outward from the finger's center,
             // with damping of its velocity (relative to the finger)
             // into it, and share the push between the two masses
@@ -1007,7 +943,7 @@ class SpringMesh {
      */
     public render(
         output: Float32Array,
-        fingers: readonly Finger[],
+        finger: Finger,
         excitation: Excitation = 'pluck'
     ) {
         const {
@@ -1036,14 +972,12 @@ class SpringMesh {
         const nFree = freeIndices.length;
         const bowing = excitation === 'bow';
 
-        for (let f = 0; f < fingers.length; f++) {
-            if (!fingers[f].active) {
-                continue;
-            }
+        const contact = this.contact;
+        if (finger.active) {
             if (bowing) {
-                this.contacts[f].bowed = this.findBowed(fingers[f]);
+                contact.bowed = this.findBowed(finger);
             } else {
-                this.findCandidates(fingers[f], this.contacts[f], output.length);
+                this.findCandidates(finger, contact, output.length);
             }
         }
 
@@ -1072,16 +1006,12 @@ class SpringMesh {
             }
 
             // Finger contact
-            this.sampleCount += 1;
-            for (let f = 0; f < fingers.length; f++) {
-                const finger = fingers[f];
-                if (finger.active) {
-                    finger.step();
-                    if (!bowing) {
-                        this.touch(finger, this.contacts[f]);
-                    } else if (this.contacts[f].bowed >= 0) {
-                        this.bow(finger, this.contacts[f].bowed);
-                    }
+            if (finger.active) {
+                finger.step();
+                if (!bowing) {
+                    this.touch(finger, contact);
+                } else if (contact.bowed >= 0) {
+                    this.bow(finger, contact.bowed);
                 }
             }
 
@@ -1449,12 +1379,6 @@ const buildHarp = (
     return new SpringMesh(springs, 1, 30);
 };
 
-interface ForceInjectionEvent {
-    force: Float32Array;
-    location: Float32Array;
-    type: 'force-injection';
-}
-
 interface AdjustParameterEvent {
     value: number;
     name: 'tension' | 'mass' | 'damping';
@@ -1467,13 +1391,11 @@ interface ChangeModelTypeEvent {
 }
 
 /**
- * A finger (e.g. the mouse while pressed, or a tracked fingertip).  Sent on
+ * The finger (the mouse or a touch, while pressed).  Sent on
  * press, on each move while pressed, and with `active: false` on release.
  */
 interface FingerEvent {
     type: 'finger';
-    /** Which finger: 0 for the mouse or a touch, 1 to 5 for fingertips */
-    id?: number;
     active: boolean;
     /** [vertical, horizontal], as fractions of the drawing's height and width */
     position: [number, number];
@@ -1481,12 +1403,6 @@ interface FingerEvent {
     radius: number;
     /** The drawing's width / height */
     aspectRatio: number;
-    /**
-     * Time to glide to `position` from the previous one; defaults to
-     * `FINGER_SMOOTHING_SECONDS`.  Set it to the interval between updates
-     * (e.g. camera frames) for smooth, continuous movement.
-     */
-    glideSeconds?: number;
 }
 
 interface ChangeExcitationEvent {
@@ -1496,7 +1412,6 @@ interface ChangeExcitationEvent {
 
 type CommunicationEvent =
     | ChangeExcitationEvent
-    | ForceInjectionEvent
     | AdjustParameterEvent
     | ChangeModelTypeEvent
     | FingerEvent;
@@ -1517,13 +1432,8 @@ interface MeshInfo {
 }
 
 class Physical extends AudioWorkletProcessor {
-    private eventQueue: ForceInjectionEvent[] = [];
     private mesh: SpringMesh = null;
-    /** By id: 0 is the mouse or a touch, 1 to 5 are tracked fingertips */
-    private readonly fingers: Finger[] = Array.from(
-        { length: MAX_FINGERS },
-        () => new Finger()
-    );
+    private readonly finger = new Finger();
     private samplesComputed = 0;
     private excitation: Excitation = 'pluck';
 
@@ -1544,12 +1454,9 @@ class Physical extends AudioWorkletProcessor {
 
         this.port.onmessage = (event: MessageEvent<CommunicationEvent>) => {
             if (event.data.type === 'finger') {
-                const finger = this.fingers[event.data.id ?? 0];
-                finger?.update(event.data);
+                this.finger.update(event.data);
             } else if (event.data.type === 'excitation') {
                 this.excitation = event.data.value;
-            } else if (event.data.type === 'force-injection') {
-                this.eventQueue.push(event.data);
             } else if (event.data.type === 'adjust-parameter') {
                 const { name, value } = event.data;
 
@@ -1594,13 +1501,7 @@ class Physical extends AudioWorkletProcessor {
     ): boolean {
         const left = outputs[0][0];
 
-        // At most one force injection per block, applied at its first sample
-        const f: ForceInjectionEvent | undefined = this.eventQueue.shift();
-        if (f !== undefined) {
-            this.mesh.strike(f.location, f.force);
-        }
-
-        this.mesh.render(left, this.fingers, this.excitation);
+        this.mesh.render(left, this.finger, this.excitation);
         this.samplesComputed += left.length;
 
         if (this.samplesComputed % 1024 === 0) {
