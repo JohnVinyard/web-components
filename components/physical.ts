@@ -142,6 +142,16 @@ const FINGER_SMOOTHING_SECONDS = 0.016;
 const DC_BLOCKER_HZ = 20;
 
 /**
+ * State smaller than this is set to exactly zero after each block.  Decaying
+ * motion otherwise sinks into subnormal floats (below ~2e-308), which x86
+ * CPUs process many times slower: CPU use climbs as the sound dies away,
+ * until the worklet can't keep up.  Felt-muted autoharp strings get there
+ * within seconds.  1e-20 is ~400dB below full scale, and no state can decay
+ * from here to subnormal within one block.
+ */
+const FLUSH_TO_ZERO = 1e-20;
+
+/**
  * Eigenvalue of the `mode`th mode (1-based) of a chain of `nFree` free masses
  * whose two ends are attached to fixed masses
  */
@@ -1241,10 +1251,35 @@ class SpringMesh {
             output[t] = Math.tanh(outputScale * highPassed);
         }
 
-        this.dcPreviousInput = dcPreviousInput;
-        this.dcPreviousOutput = dcPreviousOutput;
+        this.dcPreviousInput = flushToZero(dcPreviousInput);
+        this.dcPreviousOutput = flushToZero(dcPreviousOutput);
+        this.flushDecayedState(finger);
+    }
+
+    /** Set state that has decayed to almost nothing to zero (see FLUSH_TO_ZERO) */
+    private flushDecayedState(finger: Finger) {
+        const { freeIndices, ux, uy, vx, vy, feltEngagement, feltTarget } =
+            this;
+        for (let q = 0; q < freeIndices.length; q++) {
+            const i = freeIndices[q];
+            ux[i] = flushToZero(ux[i]);
+            uy[i] = flushToZero(uy[i]);
+            vx[i] = flushToZero(vx[i]);
+            vy[i] = flushToZero(vy[i]);
+        }
+        for (let f = 0; f < feltEngagement.length; f++) {
+            if (
+                Math.abs(feltTarget[f] - feltEngagement[f]) < FLUSH_TO_ZERO
+            ) {
+                feltEngagement[f] = feltTarget[f];
+            }
+        }
+        finger.speed = flushToZero(finger.speed);
     }
 }
+
+const flushToZero = (x: number): number =>
+    x > -FLUSH_TO_ZERO && x < FLUSH_TO_ZERO ? 0 : x;
 
 /**
  * Randomly-placed masses joined by randomly-chosen springs (two per mass,

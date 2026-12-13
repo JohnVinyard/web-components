@@ -229,6 +229,8 @@ const REVERB_MIX_SMOOTHING_SECONDS = 0.02;
 
 const reverbLabel = (file: string): string => file.replace(/\.wav$/, '');
 
+const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+
 /** Radius of a drawn mass, as a fraction of the drawing's height */
 const MASS_RADIUS = 0.004;
 
@@ -1007,65 +1009,137 @@ export class PhysicalStringSimulation extends HTMLElement {
             return bars.join('') + pressedFelts.join('');
         };
 
-        /** Draw the mesh whenever the worklet reports it */
-        const listenForMesh = (node: AudioWorkletNode) => {
-            node.port.onmessage = (event: MessageEvent<MeshInfo>) => {
-                const { masses, springs, struck } = event.data;
+        /**
+         * The drawing, kept between frames: built once per mesh, then only
+         * moved.  (Rebuilding it from markup on every update was slow enough,
+         * for the larger meshes, that updates queued up faster than they
+         * were drawn.)
+         */
+        let drawing: {
+            svg: SVGSVGElement;
+            lines: SVGLineElement[];
+            circles: SVGCircleElement[];
+            chordBars: SVGGElement;
+        } | null = null;
+        let chordBarsMarkup = '';
 
-                const ratio = this.widthToHeightRatio;
+        const svgElement = <K extends keyof SVGElementTagNameMap>(
+            name: K,
+            attributes: Record<string, string> = {}
+        ): SVGElementTagNameMap[K] => {
+            const element = document.createElementNS(SVG_NAMESPACE, name);
+            for (const [key, value] of Object.entries(attributes)) {
+                element.setAttribute(key, value);
+            }
+            return element;
+        };
 
-                // Colours come from the model's art field (see the styles)
-                const elements = masses.map((m) => {
-                    const x = m.position[1];
-                    const y = m.position[0];
-                    const struckClass =
-                        struck && pointsEqual(struck, m.position)
-                            ? ' class="struck"'
-                            : '';
-                    return `<circle${struckClass}
-                            cx="${x}"
-                            cy="${y}"
-                            r="${MASS_RADIUS}"
-                            transform="${compensateForAspectRatio(x, y, ratio)}"
-                            ></circle>`;
-                });
+        const buildDrawing = (nMasses: number, nSprings: number) => {
+            const svg = svgElement('svg', {
+                viewBox: '0 0 1 1',
+                width: '100%',
+                height: '100%',
+                style: 'background-color:transparent; pointer-events: none;',
+            });
+            const lines = Array.from({ length: nSprings }, () =>
+                svgElement('line', {
+                    'stroke-width': `${SPRING_STROKE_PX}`,
+                    'vector-effect': 'non-scaling-stroke',
+                })
+            );
+            const circles = Array.from({ length: nMasses }, () =>
+                svgElement('circle', { r: `${MASS_RADIUS}` })
+            );
+            const chordBars = svgElement('g');
+            svg.append(...lines, ...circles, chordBars);
+            clickArea.replaceChildren(svg);
+            chordBarsMarkup = '';
+            drawing = { svg, lines, circles, chordBars };
+        };
 
-                const lines = springs.map(
-                    (s) => `
-                        <line 
-                            x1="${s.m1[1]}" 
-                            x2="${s.m2[1]}" 
+        const drawMesh = (mesh: MeshInfo) => {
+            const { masses, springs, struck } = mesh;
 
-                            y1="${s.m1[0]}"
-                            y2="${s.m2[0]}" 
-                            stroke-width="${SPRING_STROKE_PX}"
-                            vector-effect="non-scaling-stroke"
-                            ></line>
-                        `
+            if (
+                drawing === null ||
+                drawing.circles.length !== masses.length ||
+                drawing.lines.length !== springs.length
+            ) {
+                buildDrawing(masses.length, springs.length);
+            }
+            const { svg, lines, circles, chordBars } = drawing;
+
+            svg.setAttribute('preserveAspectRatio', preserveAspectRatio());
+
+            const ratio = this.widthToHeightRatio;
+
+            // Colours come from the model's art field (see the styles)
+            springs.forEach((s, i) => {
+                const line = lines[i];
+                line.setAttribute('x1', `${s.m1[1]}`);
+                line.setAttribute('x2', `${s.m2[1]}`);
+                line.setAttribute('y1', `${s.m1[0]}`);
+                line.setAttribute('y2', `${s.m2[0]}`);
+            });
+
+            masses.forEach((m, i) => {
+                const circle = circles[i];
+                const x = m.position[1];
+                const y = m.position[0];
+                circle.setAttribute('cx', `${x}`);
+                circle.setAttribute('cy', `${y}`);
+                circle.setAttribute(
+                    'transform',
+                    compensateForAspectRatio(x, y, ratio)
                 );
+                circle.classList.toggle(
+                    'struck',
+                    !!struck && pointsEqual(struck, m.position)
+                );
+            });
 
-                clickArea.innerHTML = `
-                    <svg
-                        viewBox="0 0 1 1"
-                        width="100%"
-                        height="100%"
-                        style="background-color:transparent; pointer-events: none;"
-                        preserveAspectRatio="${preserveAspectRatio()}"
-                    >
+            // A handful of elements, so simply redrawn when they change
+            const markup = drawChordBars(mesh);
+            if (markup !== chordBarsMarkup) {
+                chordBars.innerHTML = markup;
+                chordBarsMarkup = markup;
+            }
 
-                        ${lines.join('')}
-                        ${elements.join('')}
-                        ${drawChordBars(event.data)}
-                    </svg>
-                `;
+            meshStats.textContent = `${masses.length.toLocaleString(
+                'en-US'
+            )} masses · ${springs.length.toLocaleString(
+                'en-US'
+            )} springs · ${(this.audioContext?.sampleRate ?? 22050).toLocaleString(
+                'en-US'
+            )} Hz`;
+        };
 
-                meshStats.textContent = `${masses.length.toLocaleString(
-                    'en-US'
-                )} masses · ${springs.length.toLocaleString(
-                    'en-US'
-                )} springs · ${(this.audioContext?.sampleRate ?? 22050).toLocaleString(
-                    'en-US'
-                )} Hz`;
+        /**
+         * Draw the mesh whenever the worklet reports it: at most once per
+         * display frame, and only its latest state.  Drawing each report as
+         * it arrived let reports pile up whenever drawing fell behind, so the
+         * display (and the pointer events queued behind the reports) lagged
+         * further and further behind.
+         */
+        const listenForMesh = (node: AudioWorkletNode) => {
+            let latest: MeshInfo | null = null;
+            let frameRequested = false;
+
+            const drawLatest = () => {
+                frameRequested = false;
+                if (latest !== null) {
+                    const mesh = latest;
+                    latest = null;
+                    drawMesh(mesh);
+                }
+            };
+
+            node.port.onmessage = (event: MessageEvent<MeshInfo>) => {
+                latest = event.data;
+                if (!frameRequested) {
+                    frameRequested = true;
+                    requestAnimationFrame(drawLatest);
+                }
             };
         };
 
