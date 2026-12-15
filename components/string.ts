@@ -110,8 +110,8 @@ const MODEL_LABELS: Record<ModelType, string> = {
 
 /**
  * The autoharp's chord bars, in the order the worklet's `AUTOHARP_CHORDS`
- * defines them (left to right in the drawing).  Holding number key n presses
- * the nth.
+ * defines them (left to right in the drawing).  Holding the nth of
+ * `CHORD_KEYS` presses the nth.
  */
 const AUTOHARP_CHORDS: readonly string[] = [
     'C',
@@ -123,6 +123,9 @@ const AUTOHARP_CHORDS: readonly string[] = [
     'Em',
     'D7',
 ];
+
+/** The keys that press each chord bar: the top letter row, from the left */
+const CHORD_KEYS: readonly string[] = ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I'];
 
 /** Width of a drawn chord bar, in the drawing's horizontal units */
 const CHORD_BAR_WIDTH = 0.01;
@@ -261,17 +264,17 @@ const compensateForAspectRatio = (
 ): string =>
     `translate(${x} ${y}) scale(${1 / widthToHeightRatio} 1) translate(${-x} ${-y})`;
 
-/** The chord bar a number key (1 to 8, on either row) presses, if any */
+/**
+ * The chord bar a key presses, if any.  Keys are matched by position rather
+ * than by letter, so they're in a row on any keyboard layout (though the
+ * letters shown on the buttons are QWERTY's).
+ */
 const chordForKey = (event: KeyboardEvent): number | null => {
     if (event.ctrlKey || event.metaKey || event.altKey) {
         return null;
     }
-    const match = /^(?:Digit|Numpad)([1-9])$/.exec(event.code);
-    if (!match) {
-        return null;
-    }
-    const bar = parseInt(match[1], 10) - 1;
-    return bar < AUTOHARP_CHORDS.length ? bar : null;
+    const bar = CHORD_KEYS.findIndex((key) => event.code === `Key${key}`);
+    return bar === -1 ? null : bar;
 };
 
 /** Whether a key press is typing into a field, rather than playing */
@@ -318,7 +321,7 @@ export class PhysicalStringSimulation extends HTMLElement {
 
     /**
      * Autoharp chord bars.  A mouse click latches a bar down (until clicked
-     * again); a held number key, or a held touch, presses one only while
+     * again); a held chord key, or a held touch, presses one only while
      * held.  The most recent hold wins, then the latched bar.
      */
     private latchedChord: number | null = null;
@@ -727,9 +730,9 @@ export class PhysicalStringSimulation extends HTMLElement {
                             type="button"
                             data-bar="${bar}"
                             aria-pressed="false"
-                            aria-keyshortcuts="${bar + 1}"
+                            aria-keyshortcuts="${CHORD_KEYS[bar]}"
                         >${chord}<span class="key" aria-hidden="true">${
-                            bar + 1
+                            CHORD_KEYS[bar]
                         }</span></button>`
                     ).join('')}
                 </div>
