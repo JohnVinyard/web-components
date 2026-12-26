@@ -4,7 +4,14 @@ interface AdjustParameterEvent {
     type: 'adjust-parameter';
 }
 
-type ModelType = 'string' | 'plate' | 'random' | 'harp' | 'autoharp' | 'gong';
+type ModelType =
+    | 'string'
+    | 'plate'
+    | 'random'
+    | 'harp'
+    | 'autoharp'
+    | 'lapsteel'
+    | 'gong';
 
 /** How the finger excites the mesh */
 type Excitation = 'pluck' | 'bow';
@@ -23,6 +30,21 @@ interface ChangeModelTypeEvent {
 interface ChangeChordEvent {
     type: 'chord';
     value: number | null;
+}
+
+/**
+ * Rest a lap steel's slide on its strings, at `position` (horizontally, as a
+ * fraction of the drawing's width), or lift it (null)
+ */
+interface SlideEvent {
+    type: 'slide';
+    position: number | null;
+}
+
+/** Pluck one of a lap steel's strings (0 is the lowest) */
+interface PluckStringEvent {
+    type: 'pluck-string';
+    string: number;
 }
 
 /** Felt damping: 1 mutes fastest, below is softer and above harder */
@@ -63,6 +85,18 @@ interface FeltInfo {
     pressed: boolean;
 }
 
+/** A lap steel's slide and neck, for drawing */
+interface SlideInfo {
+    /** Where the slide is, horizontally, or null if it's lifted */
+    position: number | null;
+    /** Where the strings' nut and bridge are, horizontally */
+    nut: number;
+    bridge: number;
+    /** The highest and lowest strings' heights */
+    top: number;
+    bottom: number;
+}
+
 interface MeshInfo {
     masses: MassInfo[];
     springs: SpringInfo[];
@@ -71,6 +105,8 @@ interface MeshInfo {
     felts: FeltInfo[];
     /** The pressed chord bar, if any */
     chord: number | null;
+    /** A lap steel's slide (null for other models) */
+    slide: SlideInfo | null;
 }
 
 const pointsEqual = (p1: Float32Array, p2: Float32Array): boolean => {
@@ -88,6 +124,7 @@ const MODEL_TYPES: readonly ModelType[] = [
     'random',
     'harp',
     'autoharp',
+    'lapsteel',
     'gong',
 ];
 
@@ -105,6 +142,7 @@ const MODEL_LABELS: Record<ModelType, string> = {
     random: 'Random',
     harp: 'Harp',
     autoharp: 'Autoharp',
+    lapsteel: 'Lap Steel',
     gong: 'Gong',
 };
 
@@ -126,6 +164,23 @@ const AUTOHARP_CHORDS: readonly string[] = [
 
 /** The keys that press each chord bar: the top letter row, from the left */
 const CHORD_KEYS: readonly string[] = ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I'];
+
+/**
+ * The lap steel's strings, lowest first, in C6 tuning (C3 E3 G3 A3 C4 E4; the
+ * worklet's `buildLapSteel` tunes them), and the keys that pluck them
+ */
+const LAP_STEEL_STRINGS: readonly string[] = ['C', 'E', 'G', 'A', 'C', 'E'];
+const STRING_KEYS: readonly string[] = CHORD_KEYS.slice(
+    0,
+    LAP_STEEL_STRINGS.length
+);
+
+/** Frets drawn on the lap steel's neck, and those with a dot inlay */
+const N_FRETS = 24;
+const INLAY_FRETS: readonly number[] = [3, 5, 7, 9, 12, 15, 17, 19, 21, 24];
+
+/** Width of the drawn slide, in the drawing's horizontal units */
+const SLIDE_WIDTH = 0.012;
 
 /** Width of a drawn chord bar, in the drawing's horizontal units */
 const CHORD_BAR_WIDTH = 0.01;
@@ -265,16 +320,20 @@ const compensateForAspectRatio = (
     `translate(${x} ${y}) scale(${1 / widthToHeightRatio} 1) translate(${-x} ${-y})`;
 
 /**
- * The chord bar a key presses, if any.  Keys are matched by position rather
- * than by letter, so they're in a row on any keyboard layout (though the
- * letters shown on the buttons are QWERTY's).
+ * Which of `keys` was pressed (the chord bar or string it plays), if any.
+ * Keys are matched by position rather than by letter, so they're in a row on
+ * any keyboard layout (though the letters shown on the buttons are
+ * QWERTY's).
  */
-const chordForKey = (event: KeyboardEvent): number | null => {
+const keyIndex = (
+    event: KeyboardEvent,
+    keys: readonly string[]
+): number | null => {
     if (event.ctrlKey || event.metaKey || event.altKey) {
         return null;
     }
-    const bar = CHORD_KEYS.findIndex((key) => event.code === `Key${key}`);
-    return bar === -1 ? null : bar;
+    const index = keys.findIndex((key) => event.code === `Key${key}`);
+    return index === -1 ? null : index;
 };
 
 /** Whether a key press is typing into a field, rather than playing */
@@ -401,6 +460,12 @@ export class PhysicalStringSimulation extends HTMLElement {
                 --hit: var(--verm);
             }
 
+            #stage[data-model='lapsteel'] {
+                --field: var(--pine);
+                --mark: var(--saffron);
+                --hit: var(--verm);
+            }
+
             #stage[data-model='gong'] {
                 --field: var(--saffron);
                 --mark: var(--plum);
@@ -502,6 +567,27 @@ export class PhysicalStringSimulation extends HTMLElement {
                 fill: var(--hit);
             }
 
+            /* The lap steel's frets, inlays and slide */
+            #click-area line.fret {
+                stroke: var(--k);
+                opacity: 0.22;
+            }
+
+            #click-area circle.inlay {
+                fill: var(--k);
+                opacity: 0.22;
+            }
+
+            #click-area rect.slide {
+                fill: var(--paper);
+                stroke: var(--k);
+                opacity: 0.85;
+            }
+
+            #stage[data-model='lapsteel'] #click-area {
+                cursor: ew-resize;
+            }
+
             /* The drawing, with the finger drawn over it */
             #field {
                 position: relative;
@@ -516,11 +602,22 @@ export class PhysicalStringSimulation extends HTMLElement {
                 background: var(--paper);
             }
 
-            #stage[data-model='autoharp'] #chords {
+            #stage[data-model='autoharp'] #chords,
+            #stage[data-model='lapsteel'] #strings {
                 display: flex;
             }
 
-            #chords .btn {
+            /* The lap steel's string buttons, like the chord buttons */
+            #strings {
+                display: none;
+                flex-wrap: wrap;
+                gap: 8px;
+                padding-top: 12px;
+                background: var(--paper);
+            }
+
+            #chords .btn,
+            #strings .btn {
                 /* Chord names are case-sensitive (Am, not AM) */
                 text-transform: none;
                 min-width: 56px;
@@ -536,7 +633,8 @@ export class PhysicalStringSimulation extends HTMLElement {
                 -webkit-touch-callout: none;
             }
 
-            #chords .btn .key {
+            #chords .btn .key,
+            #strings .btn .key {
                 font-size: 11px;
                 font-weight: 600;
                 opacity: 0.55;
@@ -621,7 +719,8 @@ export class PhysicalStringSimulation extends HTMLElement {
                 height: 100%;
             }
 
-            :host(.expanded) #chords {
+            :host(.expanded) #chords,
+            :host(.expanded) #strings {
                 padding: 12px;
             }
 
@@ -736,6 +835,19 @@ export class PhysicalStringSimulation extends HTMLElement {
                         }</span></button>`
                     ).join('')}
                 </div>
+                <div id="strings" role="group" aria-label="Strings">
+                    ${LAP_STEEL_STRINGS.map(
+                        (note, string) => `<button
+                            class="btn"
+                            type="button"
+                            data-string="${string}"
+                            aria-label="Pluck string ${string + 1} (${note})"
+                            aria-keyshortcuts="${STRING_KEYS[string]}"
+                        >${note}<span class="key" aria-hidden="true">${
+                            STRING_KEYS[string]
+                        }</span></button>`
+                    ).join('')}
+                </div>
                 <div id="stage-buttons">
                     <button id="fullscreen-toggle" class="btn" type="button">
                         Full screen
@@ -769,7 +881,7 @@ export class PhysicalStringSimulation extends HTMLElement {
                             ).join('')}
                         </select>
                     </div>
-                    <div class="control">
+                    <div class="control" id="excitation-control">
                         <label for="excitation">Play with</label>
                         <select name="excitation" id="excitation">
                             <option value="pluck">Pluck</option>
@@ -918,7 +1030,23 @@ export class PhysicalStringSimulation extends HTMLElement {
                 setExpanded(false);
                 return;
             }
-            const bar = chordForKey(event);
+            if (
+                modelTypeSelect.value === 'lapsteel' &&
+                !isTyping(event)
+            ) {
+                const string = keyIndex(event, STRING_KEYS);
+                if (string !== null) {
+                    event.preventDefault();
+                    if (!event.repeat) {
+                        // A key press counts as the user interaction
+                        // browsers require
+                        this.audioContext?.resume();
+                        pluckString(string);
+                    }
+                }
+                return;
+            }
+            const bar = keyIndex(event, CHORD_KEYS);
             if (
                 bar === null ||
                 event.repeat ||
@@ -964,6 +1092,60 @@ export class PhysicalStringSimulation extends HTMLElement {
             'series-number'
         ) as HTMLSpanElement;
         const meshStats = shadow.getElementById('mesh-stats') as HTMLSpanElement;
+
+        /**
+         * A lap steel's neck: its frets (where a real lap steel's frets would
+         * be, as a guide to where notes are; the slide needn't be on one),
+         * dot inlays, and the slide, if it's on the strings
+         */
+        const drawNeck = ({ slide }: MeshInfo): string => {
+            if (!slide) {
+                return '';
+            }
+            const { nut, bridge, top, bottom } = slide;
+            const overhang = 0.06;
+            const frets: string[] = [];
+            for (let fret = 1; fret <= N_FRETS; fret++) {
+                const x = nut + (bridge - nut) * (1 - 2 ** (-fret / 12));
+                frets.push(`<line class="fret"
+                    x1="${x}" x2="${x}"
+                    y1="${top - overhang}" y2="${bottom + overhang}"
+                    stroke-width="1"
+                    vector-effect="non-scaling-stroke"
+                ></line>`);
+                if (INLAY_FRETS.includes(fret)) {
+                    const previous =
+                        nut + (bridge - nut) * (1 - 2 ** (-(fret - 1) / 12));
+                    const cx = (x + previous) / 2;
+                    // Two dots at the octave, as on most necks
+                    const heights =
+                        fret % 12 === 0
+                            ? [bottom + overhang / 2, top - overhang / 2]
+                            : [bottom + overhang / 2];
+                    for (const cy of heights) {
+                        frets.push(`<circle class="inlay"
+                            cx="${cx}" cy="${cy}" r="${MASS_RADIUS * 1.5}"
+                            transform="${compensateForAspectRatio(
+                                cx,
+                                cy,
+                                this.widthToHeightRatio
+                            )}"
+                        ></circle>`);
+                    }
+                }
+            }
+            if (slide.position !== null) {
+                frets.push(`<rect class="slide"
+                    x="${slide.position - SLIDE_WIDTH / 2}"
+                    y="${top - overhang}"
+                    width="${SLIDE_WIDTH}"
+                    height="${bottom - top + 2 * overhang}"
+                    stroke-width="1"
+                    vector-effect="non-scaling-stroke"
+                ></rect>`);
+            }
+            return frets.join('');
+        };
 
         /**
          * An autoharp's chord bars, across all the strings where their felts
@@ -1101,8 +1283,8 @@ export class PhysicalStringSimulation extends HTMLElement {
                 );
             });
 
-            // A handful of elements, so simply redrawn when they change
-            const markup = drawChordBars(mesh);
+            // A few dozen elements, so simply redrawn when they change
+            const markup = drawChordBars(mesh) + drawNeck(mesh);
             if (markup !== chordBarsMarkup) {
                 chordBars.innerHTML = markup;
                 chordBarsMarkup = markup;
@@ -1353,6 +1535,9 @@ export class PhysicalStringSimulation extends HTMLElement {
         const excitationSelect = shadow.getElementById(
             'excitation'
         ) as HTMLSelectElement;
+        const excitationControl = shadow.getElementById(
+            'excitation-control'
+        ) as HTMLDivElement;
         excitationSelect.value = this.excitation;
 
         const sendExcitation = () => {
@@ -1450,6 +1635,32 @@ export class PhysicalStringSimulation extends HTMLElement {
         // Show the chord as it stands (e.g. after rendering again)
         sendChord();
 
+        // Lap steel strings, plucked by key or by their buttons
+        const pluckString = (string: number) => {
+            const message: PluckStringEvent = { type: 'pluck-string', string };
+            this.node?.port.postMessage(message);
+        };
+        shadow
+            .querySelectorAll<HTMLButtonElement>('#strings .btn')
+            .forEach((button, string) => {
+                button.addEventListener('pointerdown', (event: PointerEvent) => {
+                    if (event.pointerType === 'mouse' && event.button !== 0) {
+                        return;
+                    }
+                    // Plucked on press, for timing; prevent a long press from
+                    // selecting or opening a menu
+                    event.preventDefault();
+                    this.audioContext?.resume();
+                    pluckString(string);
+                });
+                // Enter or Space on a focused button
+                button.addEventListener('click', (event: MouseEvent) => {
+                    if (event.detail === 0) {
+                        pluckString(string);
+                    }
+                });
+            });
+
         const sendFeltStrength = () => {
             const message: ChangeFeltStrengthEvent = {
                 type: 'felt-strength',
@@ -1463,6 +1674,8 @@ export class PhysicalStringSimulation extends HTMLElement {
         });
 
         const sendModel = (model: ModelType) => {
+            // A new lap steel starts with its slide lifted
+            sendSlide(null);
             if (this.node?.port) {
                 const message: ChangeModelTypeEvent = {
                     type: 'model-type',
@@ -1486,6 +1699,8 @@ export class PhysicalStringSimulation extends HTMLElement {
             )}`;
             stage.dataset.model = model;
             feltControl.hidden = model !== 'autoharp';
+            // The lap steel is plucked by key, so the finger isn't used
+            excitationControl.hidden = model === 'lapsteel';
             updateAspectRatio();
             fingerOverlay.setAttribute(
                 'preserveAspectRatio',
@@ -1570,7 +1785,33 @@ export class PhysicalStringSimulation extends HTMLElement {
             fingerCircle.setAttribute('visibility', 'visible');
         };
 
+        /**
+         * The lap steel's slide follows the pointer: the mouse while it's over
+         * the drawing, or a finger while it touches it.  Only its horizontal
+         * position matters.
+         */
+        const isLapSteel = () => modelTypeSelect.value === 'lapsteel';
+        const sendSlide = (position: number | null) => {
+            const message: SlideEvent = { type: 'slide', position };
+            this.node?.port.postMessage(message);
+        };
+        clickArea.addEventListener('pointerleave', (event: PointerEvent) => {
+            if (isLapSteel() && event.pointerType === 'mouse') {
+                sendSlide(null);
+            }
+        });
+
         clickArea.addEventListener('pointerdown', (event: PointerEvent) => {
+            if (isLapSteel()) {
+                if (event.pointerType !== 'mouse') {
+                    event.preventDefault();
+                    this.audioContext?.resume();
+                    this.activePointerId = event.pointerId;
+                    clickArea.setPointerCapture(event.pointerId);
+                }
+                sendSlide(toPosition(event)[1]);
+                return;
+            }
             if (this.activePointerId !== null) {
                 return;
             }
@@ -1591,6 +1832,14 @@ export class PhysicalStringSimulation extends HTMLElement {
         });
 
         clickArea.addEventListener('pointermove', (event: PointerEvent) => {
+            if (
+                isLapSteel() &&
+                (event.pointerType === 'mouse' ||
+                    event.pointerId === this.activePointerId)
+            ) {
+                sendSlide(toPosition(event)[1]);
+                return;
+            }
             if (event.pointerId !== this.activePointerId) {
                 return;
             }
@@ -1604,6 +1853,10 @@ export class PhysicalStringSimulation extends HTMLElement {
                 return;
             }
             this.activePointerId = null;
+            if (isLapSteel()) {
+                sendSlide(null);
+                return;
+            }
             sendFinger(false, toPosition(event));
             drawFinger(null);
         };

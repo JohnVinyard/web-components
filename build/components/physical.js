@@ -210,6 +210,103 @@ const FELT_IMPEDANCE_MATCH = 0.35;
 const DEFAULT_FELT_STRENGTH = 1;
 /** Time constant for a felt's pressing onto, or lifting off, its string */
 const FELT_ENGAGE_SECONDS = 0.004;
+/** How far up the neck the slide goes, as a fraction of the string's length */
+const SLIDE_MAX = 0.75;
+/** Time constant for the slide following the pointer between its updates */
+const SLIDE_SMOOTHING_SECONDS = 0.012;
+/** Steps per mass in each string's table of stopped pitches */
+const SLIDE_TABLE_STEPS = 32;
+/**
+ * Eigenvalues of the fundamental (per unit k/m) of a string of `nSprings`
+ * equal springs, held still up to a point and constrained to zero there, as
+ * `SpringMesh.stopAtSlide` does: for each point from the nut up to a little
+ * beyond `SLIDE_MAX`, in steps of 1 / SLIDE_TABLE_STEPS of a mass.  They rise
+ * with the stopping point.
+ *
+ * With the point between masses i and j = i + 1, a of the way, the two move
+ * together as one coordinate t, along the direction that keeps
+ * (1 - a) u_i + a u_j zero: u_i = d_i t, u_j = d_j t, with d = (a, a - 1)
+ * normalized.  The masses beyond j, to the bridge, are unchanged, and the
+ * mass before i is held still.  That leaves a symmetric tridiagonal
+ * stiffness matrix, whose smallest eigenvalue is found by bisection,
+ * counting negative pivots (Sturm sequences).
+ */
+const slideEigenvalues = (nSprings) => {
+    const nPoints = Math.min(nSprings - 1, Math.ceil(nSprings * SLIDE_MAX) + 2) *
+        SLIDE_TABLE_STEPS;
+    const table = new Float64Array(nPoints + 1);
+    const nMax = nSprings;
+    const diagonal = new Float64Array(nMax);
+    const offDiagonal = new Float64Array(nMax);
+    for (let point = 0; point <= nPoints; point++) {
+        const pin = point / SLIDE_TABLE_STEPS;
+        const i = Math.floor(pin);
+        const a = pin - i;
+        const j = i + 1;
+        let di;
+        let dj;
+        if (i === 0) {
+            // i is the nut, which can't move: j alone is held (or, exactly at
+            // the nut, nothing is)
+            di = 0;
+            dj = a > 0 ? 0 : 1;
+        }
+        else {
+            const norm = Math.hypot(a, 1 - a);
+            di = a / norm;
+            dj = (a - 1) / norm;
+        }
+        // Coordinate 0 is t (or, from the nut, mass j), then masses j + 1 to
+        // the last before the bridge (nSprings - 1), each joined to the next
+        let n = 0;
+        if (dj !== 0 || di !== 0) {
+            diagonal[0] = di * di + (dj - di) * (dj - di) + dj * dj;
+            n = 1;
+        }
+        for (let m = j + 1; m < nSprings; m++) {
+            diagonal[n] = 2;
+            offDiagonal[n] = n === 0 ? 0 : m === j + 1 ? -dj : -1;
+            n += 1;
+        }
+        // Smallest eigenvalue, by bisection on the number of eigenvalues
+        // below x
+        const below = (x) => {
+            let count = 0;
+            let pivot = 1;
+            for (let r = 0; r < n; r++) {
+                const off = r > 0 ? offDiagonal[r] : 0;
+                pivot = diagonal[r] - x - (r > 0 ? (off * off) / pivot : 0);
+                if (pivot === 0) {
+                    pivot = -1e-300;
+                }
+                if (pivot < 0) {
+                    count += 1;
+                }
+            }
+            return count;
+        };
+        let lo = 0;
+        let hi = 4;
+        for (let iteration = 0; iteration < 40; iteration++) {
+            const mid = (lo + hi) / 2;
+            if (below(mid) >= 1) {
+                hi = mid;
+            }
+            else {
+                lo = mid;
+            }
+        }
+        table[point] = (lo + hi) / 2;
+    }
+    return table;
+};
+/**
+ * Where a key pluck releases the string, as a fraction of the string's length
+ * from the bridge (between the pickup and the highest slide position)
+ */
+const KEY_PLUCK_POSITION = 0.2;
+/** Displacement at the plucked point when a string is plucked by key */
+const KEY_PLUCK_DEPTH = PLUCK_DEPTH;
 /** One finger's contact state with each segment of a mesh */
 class FingerContact {
     constructor(nSegments) {
@@ -310,8 +407,9 @@ class SpringMesh {
      * @param highPassHz cutoff of the output's (6dB per octave) high-pass
      * @param felts felt pads under chord bars, which damp the masses they
      * rest on while their bar is pressed
+     * @param slideStrings strings a slide lies across (see "Slide" above)
      */
-    constructor(springs, baseKOverM, outputScale = 1, lossScale = 1, highPassHz = DC_BLOCKER_HZ, felts = []) {
+    constructor(springs, baseKOverM, outputScale = 1, lossScale = 1, highPassHz = DC_BLOCKER_HZ, felts = [], slideStrings = []) {
         this.baseKOverM = baseKOverM;
         this.outputScale = outputScale;
         this.lossScale = lossScale;
@@ -325,6 +423,13 @@ class SpringMesh {
         /** The pressed chord bar, or -1 */
         this.chord = -1;
         this.feltSmoothing = 1 - Math.exp(-1 / (FELT_ENGAGE_SECONDS * sampleRate));
+        /** Where the slide is drawn, and where it can go; null without one */
+        this.slideInfo = null;
+        this.slideOn = false;
+        /** Where the slide is, and where it's heading, along the strings (0 to 1) */
+        this.slideAlong = 0;
+        this.slideTarget = 0;
+        this.slideSmoothing = 1 - Math.exp(-1 / (SLIDE_SMOOTHING_SECONDS * sampleRate));
         // High-pass (DC blocker) filter state and coefficient
         this.dcPreviousInput = 0;
         this.dcPreviousOutput = 0;
@@ -479,6 +584,165 @@ class SpringMesh {
             this.padShares[pad] += share;
         });
         this.updateFelts();
+        this.slideMasses = slideStrings.map(({ masses }) => Int32Array.from(masses, (m) => indexOf.get(m)));
+        this.slideStiffness = Float64Array.from(slideStrings, ({ stiffness }) => stiffness);
+        this.slideTable = slideStrings.map(({ masses }) => slideEigenvalues(masses.length - 1));
+        if (slideStrings.length > 0) {
+            const nut = this.slideMasses[0][0];
+            const lastString = this.slideMasses[0];
+            const bridge = lastString[lastString.length - 1];
+            let top = Infinity;
+            let bottom = -Infinity;
+            for (const string of this.slideMasses) {
+                top = Math.min(top, this.restX[string[0]]);
+                bottom = Math.max(bottom, this.restX[string[0]]);
+            }
+            this.slideInfo = {
+                position: null,
+                nut: this.restY[nut],
+                bridge: this.restY[bridge],
+                top,
+                bottom,
+            };
+        }
+    }
+    /**
+     * Rest the slide on the strings at `position` (horizontally, as a fraction
+     * of the drawing's width), or lift it (if null).  It glides from where it
+     * was, unless it was lifted.
+     */
+    setSlide(position) {
+        if (this.slideInfo === null) {
+            return;
+        }
+        if (position === null) {
+            this.slideOn = false;
+            return;
+        }
+        const { nut, bridge } = this.slideInfo;
+        const along = (position - nut) / (bridge - nut);
+        this.slideTarget = Math.min(SLIDE_MAX, Math.max(0, along));
+        if (!this.slideOn) {
+            this.slideOn = true;
+            this.slideAlong = this.slideTarget;
+        }
+    }
+    /**
+     * Where string `s` is stopped, with the slide `along` its length from the
+     * nut: in masses from the nut, so 2.5 is halfway between its masses 2 and
+     * 3.
+     *
+     * A real string stopped there sounds 1 / (1 - along) times its open
+     * pitch.  A mode with eigenvalue lambda (per unit k/m) sounds at angular
+     * frequency w (per sample) where 2(1 - cos(w)) = k lambda, so find the
+     * stopping point whose fundamental has the eigenvalue for that pitch, in
+     * the string's table (see `slideEigenvalues`).
+     */
+    slidePin(s, along) {
+        if (along <= 0) {
+            return 0;
+        }
+        const table = this.slideTable[s];
+        const k = this.kOverM * this.slideStiffness[s];
+        const open = Math.acos(Math.max(-1, 1 - (k * table[0]) / 2));
+        const w = Math.min(Math.PI, open / (1 - along));
+        const target = (2 * (1 - Math.cos(w))) / k;
+        // The table rises with the stopping point; find where it passes the
+        // target, and interpolate
+        let lo = 0;
+        let hi = table.length - 1;
+        if (target >= table[hi]) {
+            return hi / SLIDE_TABLE_STEPS;
+        }
+        while (hi - lo > 1) {
+            const mid = (lo + hi) >> 1;
+            if (table[mid] < target) {
+                lo = mid;
+            }
+            else {
+                hi = mid;
+            }
+        }
+        const frac = (target - table[lo]) / (table[hi] - table[lo]);
+        return (lo + frac) / SLIDE_TABLE_STEPS;
+    }
+    /**
+     * After a sample's integration, stop each string at the slide (see
+     * "Slide" above): project its displacement and velocity at the slide
+     * (interpolated between the masses either side, i and j) to zero,
+     * moving i and j as little as possible, and hold the string behind the
+     * slide still.
+     *
+     * For a fixed constraint like this, projecting after each step of
+     * symplectic Euler is symplectic Euler on the constrained system: stable,
+     * and it loses no energy.
+     */
+    stopAtSlide() {
+        const { slideMasses, ux, uy, vx, vy, inverseWeight, masses } = this;
+        this.slideAlong +=
+            (this.slideTarget - this.slideAlong) * this.slideSmoothing;
+        for (let s = 0; s < slideMasses.length; s++) {
+            const string = slideMasses[s];
+            const pin = this.slidePin(s, this.slideAlong);
+            const before = Math.floor(pin);
+            const a = pin - before;
+            const i = string[before];
+            const j = string[before + 1];
+            // The nut is fixed, so can't be moved to meet the constraint
+            const wi = masses[i].fixed ? 0 : inverseWeight[i];
+            const wj = masses[j].fixed ? 0 : inverseWeight[j];
+            const gi = 1 - a;
+            const gj = a;
+            const norm = gi * gi * wi + gj * gj * wj;
+            if (norm > 0) {
+                const ci = (gi * wi) / norm;
+                const cj = (gj * wj) / norm;
+                let c = gi * ux[i] + gj * ux[j];
+                ux[i] -= c * ci;
+                ux[j] -= c * cj;
+                c = gi * uy[i] + gj * uy[j];
+                uy[i] -= c * ci;
+                uy[j] -= c * cj;
+                c = gi * vx[i] + gj * vx[j];
+                vx[i] -= c * ci;
+                vx[j] -= c * cj;
+                c = gi * vy[i] + gj * vy[j];
+                vy[i] -= c * ci;
+                vy[j] -= c * cj;
+            }
+            // Behind the slide (the nut itself, mass 0, is fixed)
+            for (let m = 1; m < before; m++) {
+                const q = string[m];
+                ux[q] = 0;
+                uy[q] = 0;
+                vx[q] = 0;
+                vy[q] = 0;
+            }
+        }
+    }
+    /**
+     * Pluck string `s` (see `SlideString`), as if pulled aside at
+     * `KEY_PLUCK_POSITION` and released: its stretch between the slide and
+     * the bridge is displaced in a triangle, peaking there
+     */
+    pluckString(s) {
+        const string = this.slideMasses[s];
+        if (!string) {
+            return;
+        }
+        const nSprings = string.length - 1;
+        const pin = this.slideOn ? this.slidePin(s, this.slideAlong) : 0;
+        const peak = Math.max(nSprings * (1 - KEY_PLUCK_POSITION), (pin + nSprings) / 2);
+        const { ux, masses } = this;
+        for (let m = Math.ceil(pin); m < nSprings; m++) {
+            const i = string[m];
+            if (masses[i].fixed || m <= pin) {
+                continue;
+            }
+            const shape = m < peak ? (m - pin) / (peak - pin) : (nSprings - m) / (nSprings - peak);
+            ux[i] += KEY_PLUCK_DEPTH * shape;
+        }
+        this.struckIndex = string[Math.round(peak)];
     }
     /**
      * Press chord bar `bar` (or none, if -1), pressing its felts onto their
@@ -550,6 +814,11 @@ class SpringMesh {
                 : null,
             felts: this.feltInfo,
             chord: this.chord >= 0 ? this.chord : null,
+            slide: this.slideInfo && Object.assign(Object.assign({}, this.slideInfo), { position: this.slideOn
+                    ? this.slideInfo.nut +
+                        this.slideAlong *
+                            (this.slideInfo.bridge - this.slideInfo.nut)
+                    : null }),
         };
     }
     setParameters({ tension, mass, damping }) {
@@ -896,6 +1165,9 @@ class SpringMesh {
                 ax[i] = 0;
                 ay[i] = 0;
                 sample += outputGain[i] * ux[i];
+            }
+            if (this.slideOn) {
+                this.stopAtSlide();
             }
             // Remove DC (e.g. a string held aside by the finger), then
             // soft-clip
@@ -1250,6 +1522,37 @@ const buildAutoharp = (nStrings = 37, lowestNote = 41) => {
     }
     return new SpringMesh(springs, 1, 30, 1, DC_BLOCKER_HZ, felts);
 };
+/**
+ * A lap steel guitar in C6 tuning (C3 E3 G3 A3 C4 E4, lowest first; see
+ * `string.ts`'s `LAP_STEEL_STRINGS`), played with a slide (see "Slide"
+ * above).
+ *
+ * Laid out like the harp, lowest string at the bottom, but with every string
+ * the same length, nut at the left and bridge at the right, as on a real
+ * one: the slide lies straight across them.  Each string has as many masses
+ * as the harp's would at its pitch.  Output is picked up near the bridge.
+ */
+const buildLapSteel = (notes = [48, 52, 55, 57, 60, 64]) => {
+    const top = 0.2;
+    const height = 0.6;
+    const start = 0.05;
+    const length = 0.9;
+    const springs = [];
+    const slideStrings = [];
+    notes.forEach((note, i) => {
+        const hz = midiToHz(note);
+        const nFree = Math.max(1, Math.floor(HARP_PARTIAL_CEILING_HZ / hz));
+        const stiffness = kOverMForFrequency(hz, chainEigenvalue(nFree));
+        const position = notes.length > 1 ? i / (notes.length - 1) : 0;
+        const string = stringSprings(nFree + 2, top + height * (1 - position), start, length, `string${i}_`, hz, stiffness, 1, 1 - PICKUP_POSITION);
+        springs.push(...string);
+        slideStrings.push({
+            masses: [...string.map(({ m1 }) => m1), string[string.length - 1].m2],
+            stiffness,
+        });
+    });
+    return new SpringMesh(springs, 1, 30, 1, DC_BLOCKER_HZ, [], slideStrings);
+};
 class Physical extends AudioWorkletProcessor {
     constructor(options) {
         super();
@@ -1260,6 +1563,8 @@ class Physical extends AudioWorkletProcessor {
         /** Autoharp settings, kept here so they carry over to a new mesh */
         this.chord = -1;
         this.feltStrength = DEFAULT_FELT_STRENGTH;
+        /** The lap steel's slide position, kept so it carries over too */
+        this.slide = null;
         /**
          * Current slider values, kept here so they carry over when the model
          * type changes
@@ -1274,6 +1579,13 @@ class Physical extends AudioWorkletProcessor {
             var _a;
             if (event.data.type === 'finger') {
                 this.finger.update(event.data);
+            }
+            else if (event.data.type === 'slide') {
+                this.slide = event.data.position;
+                this.mesh.setSlide(this.slide);
+            }
+            else if (event.data.type === 'pluck-string') {
+                this.mesh.pluckString(event.data.string);
             }
             else if (event.data.type === 'excitation') {
                 this.excitation = event.data.value;
@@ -1315,6 +1627,9 @@ class Physical extends AudioWorkletProcessor {
                 else if (value === 'autoharp') {
                     this.setMesh(buildAutoharp());
                 }
+                else if (value === 'lapsteel') {
+                    this.setMesh(buildLapSteel());
+                }
                 else {
                     throw new Error('Unsupported model type');
                 }
@@ -1326,6 +1641,7 @@ class Physical extends AudioWorkletProcessor {
         mesh.setFeltStrength(this.feltStrength);
         mesh.setChord(this.chord);
         mesh.settleFelts();
+        mesh.setSlide(this.slide);
         this.mesh = mesh;
         // Draw the new mesh right away, even if audio hasn't started yet
         this.port.postMessage(this.mesh.toMeshInfo());
